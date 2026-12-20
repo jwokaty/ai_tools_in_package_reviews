@@ -977,7 +977,7 @@ when_plot <- ggplot(new_per_month, aes(factor(month), new_reviewers)) +
   scale_y_continuous(breaks = whole_numbers, expand = expansion(mult = c(0, 0.12))) +
   labs(x = "Month of first review showing AI tool use",
        y = "Reviewers",
-       title = "When: new reviewers showing AI tool use") +
+       title = "First AI tool usage by a reviewer per month") +
   plot_theme +
   theme(panel.grid.major.x = element_blank())
 
@@ -985,7 +985,7 @@ when_plot <- ggplot(new_per_month, aes(factor(month), new_reviewers)) +
 
 # Short group names for the figure, in the order they appear along the bar.
 figure_group_names <- c(
-  "cue from the start" = "AI tool use from\ntheir first review",
+  "cue from the start" = "AI tool use from\nfirst review",
   "adopter"            = "Adopter:\nstarted later",
   "possible adopter"   = "Possible adopter:\nstarted later",
   "no cue"             = "No sign of\nAI tool use"
@@ -1017,7 +1017,7 @@ how_many_plot <- ggplot(group_counts) +
   scale_y_continuous(limits = c(0, 1.6), expand = c(0, 0)) +
   labs(x = sprintf("Number of reviewers (%d with a first or second round review)", n_reviewers_in_figure),
        y = NULL,
-       title = "Reviewers by disclosure group") +
+       title = "Reviewers by AI usage group") +
   plot_theme +
   theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(),
         panel.grid = element_blank())
@@ -1032,7 +1032,7 @@ print(how_many_plot, vp = viewport(layout.pos.row = 2, layout.pos.col = 1))
 
 For the caption:
 
-For each reviewer, AI use disclosures were counted before and after the initial disclosure. 'AI tool or model disclosure from start' indicates the first review at the started of the period includes a disclosure. 'Adopters' and 'possible adopters' have no disclosures initially but disclose later; however, 'possible adopters' have only 1 disclosure. 'No AI tool or model disclosure' does not mean AI tools or models were not used.
+For each reviewer, AI use or disclosures were counted before and after the initial review showing AI usage. 'AI tool or model use from start' indicates the first review at the start of the period includes usage. 'Adopters' and 'possible adopters' have no initial usage but do later; however, 'possible adopters' have only used AI once in the examined time period. 'No sign of AI tool use' does not mean AI tools or models were not used, only that it could not be verified.
 
 #### Figure: Reviews per month, with and without disclosing AI tool or model use
 
@@ -1046,9 +1046,9 @@ This figure counts reviews, not reviewers. For each month there are two bars. Th
 # Names of the three kinds of review, used in the legend.
 top_name <- top_reviewer$reviewer_id
 review_kinds <- c(
-  sprintf("Reviews disclosing AI tool use (%s)", top_name),
-  "Reviews disclosing AI tool or model use (other reviewers)",
-  "Reviews with no AI tool or model disclosure"
+  sprintf("Reviews showing AI tool use (%s)", top_name),
+  "Reviews showing AI tool or model use (other reviewers)",
+  "Reviews with no AI tool or model use"
 )
 
 # Reviews per month and kind. complete() keeps combinations with 0 reviews.
@@ -1097,7 +1097,7 @@ ggplot() +
   scale_x_continuous(breaks = seq_along(all_months), labels = month_labels) +
   scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
   labs(x = "Month", y = "Number of reviews", fill = NULL,
-       title = "Reviews per month: with and without AI tool use") +
+       title = "Reviews with and without AI tool use per month") +
   guides(fill = guide_legend(nrow = 3)) +
   plot_theme +
   theme(plot.title = element_text(size = 24),
@@ -1106,7 +1106,7 @@ ggplot() +
         panel.grid.major.x = element_blank())
 ```
 
-#### Figure: AI tool or model disclosed in reviews
+#### Figure: AI tool or model use in reviews
 
 One bar for each AI tool or model, from the reviews of the analysis rounds. Each review is counted once, under the first tool it names in `ai_cues` (the cues are listed in a fixed order, so this is the first one listed). The bar is the number of reviews, and the label also gives the number of reviewers who wrote them. A review that only mentions AI or LLMs in general, without naming a tool, is counted as "AI (general)". The bars add up to the number of reviews with an AI cue. A cue such as "Claude Opus 5.5" counts as Claude.
 
@@ -1150,9 +1150,9 @@ ggplot(tools_named, aes(reviews, tool)) +
   geom_col(fill = okabe_ito[["blue"]], width = 0.65) +
   geom_text(aes(label = label), hjust = -0.05, size = 18 / .pt) +
   scale_x_continuous(breaks = whole_numbers, expand = expansion(mult = c(0, 0.55))) +
-  labs(x = "Number of reviews where AI tool or model is disclosed", y = NULL,
-       title = "AI tool or model disclosed in first and second round reviews",
-       subtitle = sprintf("%d of %d first and second round reviews have an AI cue; %d name a specific tool or model",
+  labs(x = "Number of reviews where AI tool or model is used or disclosed", y = NULL,
+       title = "AI tool or model used or disclosed in first and second round reviews",
+       subtitle = sprintf("%d of %d first and second round reviews have an AI cue. %d name a specific tool or model.",
                           nrow(first_tool_per_review), nrow(reviews_in_rounds),
                           sum(first_tool_per_review$tool != general_label))) +
   plot_theme +
