@@ -1,0 +1,713 @@
+---
+title: "Bioconductor package submissions: data preparation and first look"
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+    fig-width: 9
+    fig-height: 5.5
+    fig-dpi: 200
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(stringr)
+library(lubridate)
+library(ggplot2)
+library(readr)
+library(tibble)
+library(gh)
+
+# ------------------------------------------------------------------ CONFIG
+YEARS_BACK <- 3        # window used for monthly summaries (set to 2 for two years)
+REFRESH    <- FALSE    # TRUE = ignore cached downloads and fetch again
+CACHE_DIR  <- "cache"   # PRIVATE: raw downloads and user_codes.rds hold real usernames (keep out of git)
+OUT_DIR    <- "output"  # CSVs: usernames already replaced by codes
+dir.create(CACHE_DIR, showWarnings = FALSE)
+dir.create(OUT_DIR, showWarnings = FALSE)
+
+now_utc      <- now(tzone = "UTC")
+window_start <- floor_date(now_utc %m-% years(YEARS_BACK), "month")
+
+# ColorBrewer pastel1 colours: pastel1[1] for single-colour plots, pastel1[2] for the average line;
+# plots with several groups use scale_*_brewer(palette = "pastel1")
+pastel1 <- scales::brewer_pal(palette = "Pastel1")(8)
+
+# White plot background with gray grid lines, for every plot (try theme_minimal() for no border)
+theme_set(theme_bw(base_size = 13))
+
+# Axis breaks for counts: only whole numbers, because there cannot be 12.5 reviewers or packages.
+whole_numbers <- function(limits) {
+  breaks <- pretty(limits)
+  breaks[breaks == round(breaks)]
+}
+
+# Old repo is frozen (June 2026); the new repo replaced it.
+repos <- tribble(
+  ~repo_id, ~owner,        ~name,
+  "old",    "Bioconductor", "Contributions",
+  "new",    "Bioconductor", "BiocContributions"
+)
+
+# Regexes applied to LABEL NAMES. Old repo: "2. review in progress", "3a. accepted",
+# "3b. declined", "3c. inactive", "3d. needs interop". New repo: "review in progress",
+# "package accepted", "package declined", "inactive review", "duplicate",
+# "administration required" (= review had already started in the old system).
+rx <- list(
+  review   = "(?i)review in progress",
+  accepted = "(?i)\\baccepted\\b",
+  declined = "(?i)\\bdeclined\\b",
+  inactive = "(?i)\\binactive\\b",
+  interop  = "(?i)needs interop",
+  migrated = "(?i)administration required",
+  duplicate = "(?i)^duplicate$"
+)
+
+# Comment authors treated as automation.
+bot_logins <- c("bioc-issue-bot", "github-actions[bot]")
+
+# Bot comment text that means "the maintainer pushed new code" (old system wording).
+push_rx   <- "(?i)received a valid push"
+# Bot comment text that is a build report.
+report_rx <- "(?i)(automated single package builder|first build detected|new build detected)"
+
+# Slash commands used in the new system (/recheck, /accept-policies, ...). A comment that is ONLY
+# a command is not discussion, so it is left out of reviewer/maintainer turns; commands are counted separately.
+command_only_rx <- "^\\s*/[A-Za-z][A-Za-z0-9-]*\\s*$"
+
+# Test issues. A title rule (test_title_rx) misjudged real packages, so it is OFF by default.
+# Instead, list test issues by number below (the excluded table in section 2 shows why each is dropped).
+test_title_rx <- "(?i)(^|\\s)test(ing)?(\\s|$)"
+EXCLUDE_TESTS <- FALSE
+exclude_issues <- tribble(
+  ~repo_id, ~number,
+  "old", 1,    "old", 2,    "old", 3,    "old", 728,  "old", 776,  "old", 777,
+  "old", 778,  "old", 974,  "old", 1102, "old", 728,  "old", 1579, "old", 2580,
+  "old", 2960, "old", 3236, "old", 3237, "old", 3521, "old", 3644, "old", 3645,
+  "old", 3646, "old", 3689, "old", 3690, "old", 3721, "old", 3722, "old", 3723,
+  "old", 3939, "old", 4010, "old", 4034, "old", 531,  "old", 1134, "old", 1135,
+  "old", 1143, "old", 1144, "old", 1145, "old", 1518, "old", 1519, "old", 1520,
+  "old", 1521, "old", 1522, "old", 1531, "old", 1532, "old", 1540, "old", 2927,
+  "new", 1,    "new", 4,    "new", 8,    "new", 9,    "new", 10,   "new", 13,
+  "new", 20,   "new", 22
+)
+exclude_authors <- character(0)   # e.g. your own test accounts
+
+# ---------------------------------------------------------- GitHub helpers
+if (!nzchar(gh_token())) {
+  message("No GitHub token found. Without one you get only 60 requests/hour. ",
+          "Create a token (no scopes needed for public repos) and put GITHUB_PAT=... in ~/.Renviron.")
+}
+
+# Wrapper that waits and retries when the API rate limit is hit
+gh_safe <- function(...) {
+  repeat {
+    # .progress = FALSE: the progress bar fails when the document is rendered with Quarto
+    res <- tryCatch(gh::gh(..., .progress = FALSE), error = function(e) e)
+    if (!inherits(res, "error")) return(res)
+    if (grepl("rate limit", conditionMessage(res), ignore.case = TRUE)) {
+      wait <- max(as.numeric(difftime(gh::gh_rate_limit()$reset, Sys.time(), units = "secs")), 0) + 5
+      message("Rate limit reached; waiting ", round(wait / 60, 1), " minutes")
+      Sys.sleep(wait)
+    } else stop(res)
+  }
+}
+
+iso <- function(x) format(x, "%Y-%m-%dT%H:%M:%SZ")
+```
+
+# 1. Download (cached)
+
+Issues for the whole history are downloaded (cheap: 100 per request) so duplicates
+from before the window are found. Events (label changes, assignments) and comments are
+downloaded only for issues active in the window. Re-running reuses the cache.
+
+```{r}
+#| label: fetch
+
+parse_issue <- function(x) tibble(
+  number     = x$number,
+  title      = x$title %||% "",
+  state      = x$state,
+  created_at = ymd_hms(x$created_at),
+  updated_at = ymd_hms(x$updated_at),
+  closed_at  = ymd_hms(x$closed_at %||% NA_character_),
+  author     = x$user$login %||% NA_character_,
+  body       = x$body %||% "",
+  labels     = list(map_chr(x$labels, "name")),     # list column: one character vector per issue
+  assignees  = list(map_chr(x$assignees, "login")), # current assignees
+  url        = x$html_url
+)
+
+fetch_issues <- function(owner, name, repo_id) {
+  f <- file.path(CACHE_DIR, paste0(repo_id, "_issues.rds"))
+  if (file.exists(f) && !REFRESH) return(readRDS(f))
+  items <- gh_safe("GET /repos/{owner}/{repo}/issues", owner = owner, repo = name,
+                   state = "all", per_page = 100, .limit = Inf)
+  items <- Filter(function(x) is.null(x$pull_request), items)  # this endpoint also returns pull requests
+  out <- bind_rows(map(items, parse_issue)) |> mutate(repo_id = repo_id, .before = 1)
+  saveRDS(out, f); out
+}
+
+# All comments on all issues, newest since the window start (one repo-wide request series)
+fetch_comments <- function(owner, name, repo_id) {
+  f <- file.path(CACHE_DIR, paste0(repo_id, "_comments.rds"))
+  if (file.exists(f) && !REFRESH) return(readRDS(f))
+  items <- gh_safe("GET /repos/{owner}/{repo}/issues/comments", owner = owner, repo = name,
+                   since = iso(window_start), per_page = 100, .limit = Inf)
+  out <- bind_rows(map(items, \(x) tibble(
+    number      = as.integer(str_extract(x$issue_url, "\\d+$")),
+    comment_id  = x$id,
+    login       = x$user$login %||% NA_character_,
+    user_type   = x$user$type %||% NA_character_,
+    association = x$author_association %||% NA_character_,
+    created_at  = ymd_hms(x$created_at),
+    body        = x$body %||% ""))) |>
+    mutate(repo_id = repo_id, .before = 1)
+  saveRDS(out, f); out
+}
+
+# Events (labeled, unlabeled, assigned, closed, ...) one issue at a time.
+# The cache stores each issue's updated_at so changed issues are fetched again.
+fetch_events <- function(owner, name, repo_id, issues) {
+  f <- file.path(CACHE_DIR, paste0(repo_id, "_events.rds"))
+  cache <- if (file.exists(f)) readRDS(f) else list()
+  active <- issues |> filter(updated_at >= window_start)
+  for (i in seq_len(nrow(active))) {
+    key   <- as.character(active$number[i])
+    stamp <- iso(active$updated_at[i])
+    if (!REFRESH && !is.null(cache[[key]]) && identical(cache[[key]]$stamp, stamp)) next
+    items <- gh_safe("GET /repos/{owner}/{repo}/issues/{issue_number}/events",
+                     owner = owner, repo = name, issue_number = active$number[i],
+                     per_page = 100, .limit = Inf)
+    cache[[key]] <- list(stamp = stamp, events = bind_rows(map(items, \(e) tibble(
+      event      = e$event,
+      created_at = ymd_hms(e$created_at),
+      actor      = e$actor$login %||% NA_character_,
+      label      = e$label$name %||% NA_character_,
+      assignee   = e$assignee$login %||% NA_character_))))
+    if (i %% 100 == 0) { saveRDS(cache, f); message("events: ", i, "/", nrow(active)) }
+  }
+  saveRDS(cache, f)
+  imap(cache, \(x, k) mutate(x$events, number = as.integer(k))) |>
+    bind_rows() |> mutate(repo_id = repo_id, .before = 1)
+}
+
+issues_all <- vector("list", nrow(repos)); comments <- vector("list", nrow(repos)); events <- vector("list", nrow(repos))
+for (i in seq_len(nrow(repos))) {
+  r <- repos[i, ]
+  issues_all[[i]] <- fetch_issues(r$owner, r$name, r$repo_id)
+  comments[[i]]   <- fetch_comments(r$owner, r$name, r$repo_id)
+  events[[i]]     <- fetch_events(r$owner, r$name, r$repo_id, issues_all[[i]])
+}
+issues   <- bind_rows(issues_all)
+comments <- bind_rows(comments)
+events   <- bind_rows(events)
+
+cat(nrow(issues), "issues,", nrow(comments), "comments,", nrow(events), "events\n")
+```
+
+## Replace usernames with codes
+
+Everything after this point uses codes (U001, U002, ...) instead of GitHub usernames, so no
+username appears in printed tables or saved files. One person has one code in every role
+(author, reviewer, commenter, mentioned). Automation accounts listed in `bot_logins` keep
+their names. The code-to-username table is saved in `cache/user_codes.rds` (keep it private),
+so codes stay the same on later runs and new people are added at the end.
+
+```{r}
+#| label: codes
+
+user_codes_file <- file.path(CACHE_DIR, "user_codes.rds")
+
+is_bot_name <- function(x) x %in% bot_logins | str_detect(x, "\\[bot\\]$")
+
+# An @mention: not preceded by a letter/digit (skips e-mail addresses) and not followed by "/"
+# (skips team mentions such as @Bioconductor/core)
+mention_rx <- "(?<![A-Za-z0-9])@([A-Za-z0-9-]+)(?![A-Za-z0-9/-])"
+
+mentioned <- c(issues$title, issues$body, comments$body) |>
+  str_extract_all(mention_rx) |> unlist() |> str_remove("^@")
+
+api_bots <- comments$login[comments$user_type == "Bot"]   # accounts GitHub itself marks as bots
+all_logins <- c(issues$author, unlist(issues$assignees), comments$login,
+                events$actor, events$assignee, mentioned) |> unique() |> na.omit() |> as.character()
+all_logins <- all_logins[!is_bot_name(all_logins) & !(all_logins %in% api_bots)]
+all_logins <- all_logins[!duplicated(tolower(all_logins))]   # GitHub names are not case sensitive
+
+lookup <- if (file.exists(user_codes_file)) readRDS(user_codes_file) else
+  tibble(key = character(), login = character(), code = character())
+
+new_logins <- all_logins[!(tolower(all_logins) %in% lookup$key)]
+if (length(new_logins) > 0) {
+  new_logins <- sample(new_logins)   # random order, so codes do not follow the alphabet
+  lookup <- bind_rows(lookup, tibble(key = tolower(new_logins), login = new_logins,
+                                     code = sprintf("U%03d", nrow(lookup) + seq_along(new_logins))))
+  saveRDS(lookup, user_codes_file)
+}
+
+# Username -> code. Bots and NA pass through unchanged.
+to_code <- function(x) {
+  out <- lookup$code[match(tolower(x), lookup$key)]
+  if_else(is.na(out), x, out)
+}
+# For the CONSOLE only (do not put it in the document): who("U012")
+who <- function(code) lookup$login[match(code, lookup$code)]
+
+# Hide usernames inside text: @mentions, the owner part of github.com/<owner>/... links, e-mail addresses
+mask_text <- function(x) {
+  x <- str_replace_all(x, mention_rx, \(m) paste0("@", to_code(str_remove(m, "^@"))))
+  x <- str_replace_all(x, "(?<=github\\.com/)[A-Za-z0-9-]+(?=/)", \(m) to_code(m))
+  str_replace_all(x, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "<email>")
+}
+
+issues$author     <- to_code(issues$author)
+issues$assignees  <- map(issues$assignees, to_code)
+issues$title      <- mask_text(issues$title)
+issues$body       <- mask_text(issues$body)
+comments$login    <- to_code(comments$login)
+comments$body     <- mask_text(comments$body)
+events$actor      <- to_code(events$actor)
+events$assignee   <- to_code(events$assignee)
+exclude_authors   <- to_code(exclude_authors)   # so the author filter below still works
+
+cat(nrow(lookup), "people have codes\n")
+```
+
+# 2. Clean and identify packages
+
+A package is identified by its name, so the same package opened twice (resubmission,
+or moved from the old repo to the new one) is counted once. The key comes from the
+issue title when it is a single word (the submission instructions ask for the package
+name as the title). Otherwise it comes from the `Repository:` URL in the issue text.
+`pkg_key_source` shows which was used. Fix wrong keys in `pkg_overrides.csv`
+(columns `repo_id`, `number`, `pkg_key`).
+
+```{r}
+#| label: clean
+
+clean_title <- function(x) {
+  x |>
+    str_replace_all("[^A-Za-z0-9. ]", " ") |>
+    str_remove_all("(?i)\\b(inactive|r package|new|package|packages|submission|submit|bioconductor|bioc|please|review|request|for)\\b") |>
+    str_squish()
+}
+
+issues <- issues |>
+  mutate(
+    title_clean = clean_title(title),
+    title_token = if_else(str_detect(title_clean, "^[A-Za-z][A-Za-z0-9.]*$"), title_clean, NA_character_),
+    body_repo   = str_match(body, "(?i)Repository:\\s*<?\\s*https?://(?:www\\.)?github\\.com/([^/\\s>]+)/([^/\\s>)\\]]+)")[, 3] |>
+                    str_remove("(?i)\\.git$") |> str_remove("[.,;]+$"),
+    pkg_key        = tolower(coalesce(title_token, body_repo)),
+    pkg_key_source = case_when(!is.na(title_token) ~ "title", !is.na(body_repo) ~ "body", TRUE ~ "none"),
+    pkg_key        = coalesce(pkg_key, paste0("issue-", repo_id, "-", number)),  # unknown name: treat as unique
+    is_dup_label   = map_lgl(labels, \(l) any(str_detect(l, rx$duplicate))),
+    is_migrated    = map_lgl(labels, \(l) any(str_detect(l, rx$migrated))),
+    looks_like_test = str_detect(title, test_title_rx)
+  )
+
+# Manual fixes (optional file)
+if (file.exists("pkg_overrides.csv")) {
+  ov <- read_csv("pkg_overrides.csv", show_col_types = FALSE) |> mutate(pkg_key = tolower(pkg_key))
+  issues <- issues |> rows_update(ov, by = c("repo_id", "number"))
+}
+
+issues <- issues |>
+  mutate(in_exclude_list = paste(repo_id, number) %in% paste(exclude_issues$repo_id, exclude_issues$number),
+         valid = !is_dup_label & !in_exclude_list & !(EXCLUDE_TESTS & looks_like_test) & !(author %in% exclude_authors))
+
+cat("excluded:", sum(!issues$valid), "of", nrow(issues), "issues\n")
+count(issues, pkg_key_source)
+
+# The excluded issues and the reason (an issue can have more than one reason; the first listed is shown)
+excluded <- issues |> filter(!valid) |>
+  mutate(reason = case_when(is_dup_label ~ "labeled duplicate",
+                            in_exclude_list ~ "in exclude_issues list",
+                            EXCLUDE_TESTS & looks_like_test ~ "title looks like a test",
+                            TRUE ~ "excluded author")) |>
+  select(repo_id, number, title, reason, created_at, url)
+count(excluded, repo_id, reason)
+#print(excluded, n = Inf, width = 160)
+```
+
+## Label-derived status
+
+```{r}
+#| label: status
+
+has_label <- function(labs, pattern) map_lgl(labs, \(l) any(str_detect(l, pattern)))
+
+issues <- issues |>
+  mutate(outcome = case_when(
+    state == "open"                       ~ "open",
+    has_label(labels, rx$accepted)        ~ "accepted",
+    has_label(labels, rx$declined)        ~ "declined",
+    has_label(labels, rx$inactive)        ~ "inactive",
+    has_label(labels, rx$interop)         ~ "needs interop",
+    TRUE                                  ~ "closed, no outcome label"  # includes accepted-but-label-forgotten
+  ))
+
+# Review start/end from label events. Review ends when the review label is removed
+# (old system swaps it for 3a/3b/3c) or, failing that, when the issue closes.
+ev_review <- events |> filter(event == "labeled", str_detect(label, rx$review)) |>
+  group_by(repo_id, number) |> summarise(review_start = min(created_at), .groups = "drop")
+ev_review_end <- events |> filter(event == "unlabeled", str_detect(label, rx$review)) |>
+  inner_join(ev_review, by = c("repo_id", "number")) |> filter(created_at > review_start) |>
+  group_by(repo_id, number) |> summarise(review_label_removed = min(created_at), .groups = "drop")
+ev_assign <- events |> filter(event == "assigned") |> arrange(created_at) |>
+  group_by(repo_id, number) |>
+  summarise(first_assigned = min(created_at), reviewer = first(assignee), .groups = "drop")
+
+issues <- issues |>
+  left_join(ev_review, by = c("repo_id", "number")) |>
+  left_join(ev_review_end, by = c("repo_id", "number")) |>
+  left_join(ev_assign, by = c("repo_id", "number")) |>
+  mutate(
+    review_end = coalesce(review_label_removed, closed_at),
+    review_end = if_else(!is.na(review_start) & !is.na(review_end) & review_end < review_start, NA_POSIXct_, review_end),
+    days_to_reviewer = as.numeric(difftime(first_assigned, created_at, units = "days")),
+    days_in_review   = as.numeric(difftime(review_end, review_start, units = "days")),
+    days_total       = as.numeric(difftime(closed_at, created_at, units = "days"))
+  )
+```
+
+# 3. Unique submissions per month
+
+```{r}
+#| label: unique
+
+months <- tibble(month = seq(floor_date(window_start, "month"), floor_date(now_utc, "month"), by = "month"))
+
+# One row per package; first_opened is the earliest issue over all history (both repos)
+pkgs <- issues |> filter(valid) |>
+  group_by(pkg_key) |>
+  summarise(first_opened = min(created_at), n_issues = n(),
+            repos = paste(sort(unique(repo_id)), collapse = "+"), .groups = "drop")
+
+# The issue that represents a package: prefers one that went through review, then the newest
+pkg_issue <- issues |> filter(valid) |>
+  arrange(pkg_key, desc(!is.na(review_start)), desc(created_at)) |>
+  group_by(pkg_key) |> slice(1) |> ungroup() |>
+  left_join(pkgs, by = "pkg_key")
+
+# Same count with duplicates left in, to see how much de-duplication matters
+issues_per_month <- issues |> filter(valid) |> mutate(month = floor_date(created_at, "month")) |>
+  count(month, name = "issues_opened")
+
+new_per_month <- pkgs |> mutate(month = floor_date(first_opened, "month")) |>
+  count(month, name = "new_unique_packages")
+
+# start from `months` so every month appears, in order, with 0 where nothing happened
+new_per_month <- months |>
+  left_join(new_per_month, by = "month") |>
+  left_join(issues_per_month, by = "month") |>
+  mutate(across(c(new_unique_packages, issues_opened), \(x) replace_na(x, 0)))
+new_per_month |> print(n = 60)
+
+# Average per month, leaving out the current month because it is not finished
+avg_new <- new_per_month |> filter(month < floor_date(now_utc, "month")) |>
+  pull(new_unique_packages) |> mean()
+
+ggplot(new_per_month, aes(month, new_unique_packages)) +
+  geom_col(fill = pastel1[1]) +
+  geom_hline(yintercept = avg_new, linetype = "dashed", colour = pastel1[2], linewidth = 0.8) +
+  annotate("label", x = min(new_per_month$month), y = avg_new, hjust = 0, vjust = -0.3,
+           fill = "white", colour = "black", label = paste0("average: ", round(avg_new, 1), " per month")) +
+  scale_y_continuous(breaks = whole_numbers) +
+  labs(x = NULL, y = "Packages", title = "New unique package submissions per month")
+```
+
+# 4. Packages in review and closed per month
+
+```{r}
+#| label: monthly
+
+# "In review" = between review_start and review_end (see section 2).
+# during_month: in review at any time that month. end_of_month: in review at the end of the month.
+in_review <- pkg_issue |> filter(!is.na(review_start)) |> select(pkg_key, outcome, review_start, review_end)
+
+review_per_month <- months |>
+  mutate(month_end = month %m+% months(1)) |>
+  cross_join(in_review) |>
+  summarise(
+    in_review_during_month = n_distinct(pkg_key[review_start < month_end & (is.na(review_end) | review_end >= month)]),
+    in_review_end_of_month = n_distinct(pkg_key[review_start <= month_end & (is.na(review_end) | review_end > month_end)]),
+    .by = month)
+
+# Packages entering and leaving review each month. A package leaves review accepted when its review
+# ended that month and its outcome is "accepted" (the outcome comes from the labels, see section 2).
+review_flow_per_month <- months |>
+  left_join(in_review |> count(month = floor_date(review_start, "month"), name = "entered_review"),
+            by = "month") |>
+  left_join(in_review |> filter(outcome == "accepted", !is.na(review_end)) |>
+              count(month = floor_date(review_end, "month"), name = "accepted_from_review"),
+            by = "month") |>
+  mutate(across(c(entered_review, accepted_from_review), \(x) replace_na(x, 0)))
+
+closed_per_month <- pkg_issue |> filter(state == "closed", closed_at >= window_start) |>
+  mutate(month = floor_date(closed_at, "month")) |>
+  count(month, outcome) |>
+  complete(months, outcome, fill = list(n = 0))
+
+closed_wide <- closed_per_month |> pivot_wider(names_from = outcome, values_from = n, values_fill = 0) |>
+  mutate(closed_total = rowSums(across(-month)))
+
+monthly <- new_per_month |> left_join(review_per_month, by = "month") |>
+  left_join(review_flow_per_month, by = "month") |> left_join(closed_wide, by = "month")
+print(monthly, n = 60, width = 200)
+
+review_per_month |> select(month, in_review_end_of_month) |>
+  left_join(review_flow_per_month, by = "month") |>
+  pivot_longer(-month, names_to = "measure", values_to = "packages") |>
+  mutate(measure = factor(measure,
+           levels = c("in_review_end_of_month", "entered_review", "accepted_from_review"),
+           labels = c("In review at end of month", "Entered review during month", "Accepted during month"))) |>
+  ggplot(aes(month, packages, colour = measure)) + geom_line() + geom_point() +
+  scale_colour_brewer(palette = "Pastel1") +
+  scale_y_continuous(breaks = whole_numbers) +
+  labs(x = NULL, y = "Packages", colour = NULL,
+       title = "Packages in review, entering review and accepted, by month")
+
+ggplot(closed_per_month, aes(month, n, fill = outcome)) + geom_col() +
+  scale_fill_brewer(palette = "Pastel1") +
+  scale_y_continuous(breaks = whole_numbers) +
+  labs(x = NULL, y = "Packages", fill = NULL, title = "Packages closed per month, by outcome")
+```
+
+# 5. Rounds
+
+Several definitions are computed because "round" is not recorded anywhere:
+
+- `n_pushes`: bot comments saying a new push was received (old wording). Each push is a maintainer response.
+- `n_reports`: bot build-report comments.
+- `n_rounds_turns`: **human** back-and-forth. Bot comments are dropped, consecutive comments by the same role are merged into one turn, and a round is one reviewer turn followed by a maintainer turn.
+  Roles: maintainer = the person who submitted the package (the issue author); reviewer = anyone ever assigned to the issue; other = everyone else, including Core Team members who are not assigned.
+
+```{r}
+#| label: rounds
+
+comments <- comments |>
+  mutate(is_bot = user_type == "Bot" | login %in% bot_logins | str_detect(login, "\\[bot\\]$"),
+         is_command = str_detect(body, command_only_rx))
+
+assigned_long <- bind_rows(
+  events |> filter(event == "assigned") |> select(repo_id, number, reviewer = assignee),
+  issues |> select(repo_id, number, assignees) |> unnest(assignees) |> rename(reviewer = assignees)
+) |> distinct() |> filter(!is.na(reviewer))
+
+human <- comments |> filter(!is_bot, !is_command) |>
+  left_join(issues |> select(repo_id, number, issue_author = author), by = c("repo_id", "number")) |>
+  left_join(assigned_long |> mutate(is_reviewer = TRUE), by = c("repo_id", "number", "login" = "reviewer")) |>
+  mutate(is_reviewer = coalesce(is_reviewer, FALSE),   # NA = never assigned
+         role = case_when(login == issue_author ~ "maintainer", is_reviewer ~ "reviewer", TRUE ~ "other")) |>
+  arrange(repo_id, number, created_at)
+
+# keep the first comment of each run of the same role, then count reviewer -> maintainer switches
+rounds_turns <- human |>
+  group_by(repo_id, number) |>
+  filter(is.na(lag(role)) | role != lag(role)) |>
+  mutate(prev = lag(role)) |>
+  summarise(n_rounds_turns = sum(role == "maintainer" & prev == "reviewer", na.rm = TRUE), .groups = "drop")
+
+human_counts <- human |> count(repo_id, number, role) |>
+  pivot_wider(names_from = role, values_from = n, values_fill = 0, names_prefix = "n_comments_")
+
+bot_counts <- comments |> filter(is_bot) |> group_by(repo_id, number) |>
+  summarise(n_pushes = sum(str_detect(body, push_rx)), n_reports = sum(str_detect(body, report_rx)), .groups = "drop")
+
+# Command-only comments by humans, counted per issue
+command_counts <- comments |> filter(!is_bot, is_command) |> group_by(repo_id, number) |>
+  summarise(n_commands = n(),
+            n_recheck = sum(str_detect(body, "(?i)^\\s*/recheck")),
+            n_accept_policies = sum(str_detect(body, "(?i)^\\s*/accept-policies")), .groups = "drop")
+
+pkg_issue <- pkg_issue |>
+  select(-any_of(c("n_rounds_turns", "n_pushes", "n_reports", "n_commands", "n_recheck", "n_accept_policies"))) |>
+  left_join(command_counts, by = c("repo_id", "number")) |>
+  left_join(rounds_turns, by = c("repo_id", "number")) |>
+  left_join(bot_counts, by = c("repo_id", "number")) |>
+  left_join(human_counts, by = c("repo_id", "number")) |>
+  mutate(across(c(n_rounds_turns, n_pushes, n_reports, n_commands, n_recheck, n_accept_policies, starts_with("n_comments_")), \(x) replace_na(x, 0)))
+
+# Only issues OPENED inside the window have all their comments downloaded
+rounds_cohort <- pkg_issue |> filter(created_at >= window_start, state == "closed")
+
+rounds_cohort |> group_by(outcome) |>
+  summarise(n = n(), median_turns = median(n_rounds_turns), mean_turns = mean(n_rounds_turns),
+            median_pushes = median(n_pushes), median_reports = median(n_reports))
+
+ggplot(rounds_cohort, aes(n_rounds_turns)) + geom_bar(fill = pastel1[1]) + facet_wrap(~outcome, scales = "free_y") +
+  scale_x_continuous(breaks = whole_numbers) + scale_y_continuous(breaks = whole_numbers) +
+  labs(x = "Reviewer-maintainer rounds", y = "Packages")
+
+rounds_by_month <- rounds_cohort |> mutate(month = floor_date(closed_at, "month")) |>
+  summarise(closed = n(), median_turns = median(n_rounds_turns), median_pushes = median(n_pushes), .by = month) |>
+  arrange(month)
+rounds_by_month |> print(n = 40)
+```
+
+# 6. Other questions the same data can answer
+
+## Time
+
+```{r}
+#| label: times
+
+times_by_month <- pkg_issue |> filter(state == "closed", closed_at >= window_start) |>
+  mutate(month = floor_date(closed_at, "month")) |>
+  summarise(closed = n(),
+            median_days_to_reviewer = median(days_to_reviewer, na.rm = TRUE),
+            median_days_in_review   = median(days_in_review, na.rm = TRUE),
+            median_days_total       = median(days_total, na.rm = TRUE), .by = month) |>
+  arrange(month)
+times_by_month |> print(n = 40)
+```
+
+## Time until a reviewer is assigned
+
+Days from when a package was submitted (the issue was created) to when its first reviewer was assigned
+(`days_to_reviewer`). Each point is the median for the packages whose first reviewer was assigned that month,
+with one line per repository. The size of a point is the number of packages, so months with only a few
+packages (a less reliable median) look smaller. Negative waits, which can happen for issues moved between
+repositories, are left out.
+
+```{r}
+#| label: wait-to-reviewer
+
+wait_by_month <- pkg_issue |>
+  filter(!is.na(first_assigned), days_to_reviewer >= 0, first_assigned >= window_start) |>
+  mutate(month = floor_date(first_assigned, "month"),
+         repo  = if_else(repo_id == "old", "Contributions (old)", "BiocContributions (new)")) |>
+  summarise(packages = n(), median_days = median(days_to_reviewer), .by = c(month, repo)) |>
+  arrange(repo, month)
+wait_by_month |> print(n = 80)
+
+ggplot(wait_by_month, aes(month, median_days, colour = repo)) +
+  geom_line() + geom_point(aes(size = packages)) +
+  scale_colour_brewer(palette = "Pastel1") +
+  scale_size_continuous(range = c(2, 6), breaks = whole_numbers) +
+  labs(x = "Month the first reviewer was assigned", y = "Median days from submission",
+       colour = NULL, size = "Packages",
+       title = "Time from submission until a reviewer is assigned")
+```
+
+## Time until the first reviewer comment
+
+Days from when a package was submitted to the first human comment by its reviewer (anyone assigned to the
+issue, see section 5). This is the first thing a reviewer wrote, which can be a short reply and not a full
+review. Each point is the median for the packages whose first reviewer comment was written that month, one
+line per repository, and the number above a point is the number of packages. Only issues opened inside the window
+are used, because only their comments are downloaded. Packages with no reviewer comment yet are left out.
+
+```{r}
+#| label: wait-to-first-comment
+
+first_reviewer_comment <- human |>
+  filter(role == "reviewer") |>
+  summarise(first_reviewer_comment = min(created_at), .by = c(repo_id, number))
+
+first_comment_by_month <- pkg_issue |>
+  filter(created_at >= window_start) |>
+  inner_join(first_reviewer_comment, by = c("repo_id", "number")) |>
+  mutate(days_to_first_comment = as.numeric(difftime(first_reviewer_comment, created_at, units = "days"))) |>
+  filter(days_to_first_comment >= 0) |>
+  mutate(month = floor_date(first_reviewer_comment, "month"),
+         repo  = if_else(repo_id == "old", "Contributions (old)", "BiocContributions (new)")) |>
+  summarise(packages = n(), median_days = median(days_to_first_comment), .by = c(month, repo)) |>
+  arrange(repo, month)
+first_comment_by_month |> print(n = 80)
+
+ggplot(first_comment_by_month, aes(month, median_days, colour = repo)) +
+  geom_line() + geom_point(size = 3) +
+  geom_text(aes(label = packages), colour = "black", vjust = -1, size = 3, show.legend = FALSE) +   # number of packages
+  scale_colour_brewer(palette = "Pastel1") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.12))) +
+  labs(x = "Month of the first reviewer comment", y = "Median days from submission",
+       colour = NULL,
+       title = "Time from submission until the first reviewer comment",
+       caption = "Number above each point = packages")
+```
+
+## Reviewer workload by month (reviewers shown by code)
+
+Each package is assigned to one reviewer: the first person assigned to its issue. A package
+counts toward that reviewer's load in every month where it was in review at any time (from
+`review_start` to `review_end`, see section 4). Packages without a review start or a reviewer
+are left out. Columns of the monthly table:
+
+- `active_reviewers`: reviewers with at least one package in review that month.
+- `total_packages`: packages in review that month (one per package).
+- `mean_per_reviewer`, `median_per_reviewer`, `max_per_reviewer`: how many packages each active reviewer had at once.
+- `top_reviewer_share`: share of that month's packages held by the busiest reviewer.
+- `new_assignments`: packages whose reviewer was first assigned that month.
+
+```{r}
+#| label: reviewers
+
+reviewer_pkgs <- pkg_issue |> filter(!is.na(reviewer), !is.na(review_start)) |>
+  select(pkg_key, reviewer, review_start, review_end)
+
+# One row per reviewer per month: how many packages they had in review
+reviewer_month <- months |>
+  mutate(month_end = month %m+% months(1)) |>
+  cross_join(reviewer_pkgs) |>
+  filter(review_start < month_end, is.na(review_end) | review_end >= month) |>
+  count(month, reviewer, name = "packages")
+
+assignments <- pkg_issue |> filter(!is.na(first_assigned), !is.na(reviewer)) |>
+  mutate(month = floor_date(first_assigned, "month")) |>
+  count(month, name = "new_assignments")
+
+reviewer_load_by_month <- reviewer_month |>
+  summarise(active_reviewers = n(), total_packages = sum(packages),
+            mean_per_reviewer = round(mean(packages), 2), median_per_reviewer = median(packages),
+            max_per_reviewer = max(packages), .by = month) |>
+  mutate(top_reviewer_share = round(max_per_reviewer / total_packages, 2)) |>
+  right_join(months, by = "month") |>
+  left_join(assignments, by = "month") |>
+  mutate(across(c(active_reviewers, total_packages, new_assignments), \(x) replace_na(x, 0))) |>
+  arrange(month)
+print(reviewer_load_by_month, n = Inf, width = 160)
+
+# Reviewers active and average load per active reviewer
+ggplot(reviewer_load_by_month, aes(month, active_reviewers)) +
+  geom_line(colour = pastel1[1]) + geom_point(colour = pastel1[1]) +
+  scale_y_continuous(breaks = whole_numbers) +
+  labs(x = NULL, y = "Reviewers", title = "Reviewers with a package in review each month")
+
+reviewer_load_by_month |>
+  select(month, mean = mean_per_reviewer, busiest = max_per_reviewer) |>
+  pivot_longer(-month, names_to = "measure", values_to = "packages") |>
+  ggplot(aes(month, packages, colour = measure)) + geom_line() + geom_point() +
+  scale_colour_brewer(palette = "Pastel1") +
+  labs(x = NULL, y = "Packages in review", colour = NULL,
+       title = "Packages in review per active reviewer: average and busiest")
+```
+
+# 7. Save results
+
+```{r}
+#| label: save
+
+pkg_out <- pkg_issue |>
+  select(pkg_key, repo_id, number, state, outcome, created_at, first_opened, closed_at, review_start, review_end,
+         days_to_reviewer, days_in_review, days_total, n_issues, repos, is_migrated, pkg_key_source,
+         n_rounds_turns, n_pushes, n_reports, n_commands, n_recheck, n_accept_policies,
+         starts_with("n_comments_"), author, reviewer)
+
+write_csv(pkg_out, file.path(OUT_DIR, "packages.csv"))
+write_csv(monthly, file.path(OUT_DIR, "monthly_summary.csv"))
+write_csv(times_by_month, file.path(OUT_DIR, "times_by_month.csv"))
+write_csv(wait_by_month, file.path(OUT_DIR, "wait_to_reviewer_by_month.csv"))
+write_csv(first_comment_by_month, file.path(OUT_DIR, "wait_to_first_comment_by_month.csv"))
+write_csv(reviewer_load_by_month, file.path(OUT_DIR, "reviewer_load_by_month.csv"))
+```

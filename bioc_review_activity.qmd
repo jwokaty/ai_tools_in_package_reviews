@@ -1,0 +1,1152 @@
+---
+title: "Bioconductor review activity per reviewer"
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: true
+---
+
+## What this document does
+
+The work has three stages. The analysis only runs on data that a person has checked.
+
+1.  **Stage 1, build the data (automatic).** Downloads issue comments from the two submission repositories (GitHub API). Labels each comment as `reviewer`, `maintainer` or `bot`, and each reviewer comment as a review, a nudge or other. Numbers the review rounds. Flags comments that mention AI tools (a keyword cue only, never proof of AI use). The code reads no hand-coded labels. Replaces GitHub usernames with pseudonyms (R01, R02, ...). Writes `output/reviews.csv`, one row per reviewer comment. These labels come from rules in the code and are **not yet checked**.
+2.  **Stage 2, human review.** A person checks `reviews.csv` and saves the corrected copy under the name in `verified_file`.
+3.  **Stage 3, analysis.** Uses the labels in the checked file only (`all_v3.csv` by default, see `verified_file`). It reads `reviews.csv` only for the ids of comments not yet checked and, if the checked file lacks it, for `is_assigned`, which is data from GitHub and not a label. It stops with a message if that file is missing or has invalid values.
+
+**Using it in RStudio.** Run the chunks from the top through the end of Stage 1, then do the human review. After the checked file exists, run the Stage 3 chunks. Their tables stay in the Environment pane, so you can open them with `View()` and adjust the code. *Run All* and *Render* stop at the Stage 3 gate, with a message, until the checked file (`verified_file`) exists. Rendering gives the HTML report but does not keep the objects in your session.
+
+**Requirements.** R 4.4 or later and the packages httr2, dplyr, stringr, purrr, tibble, readr, tidyr, ggplot2 and knitr. Set the environment variable `GITHUB_PAT` to a GitHub token before running. Without a token GitHub allows only 60 requests per hour, which is not enough.
+
+Downloaded data is cached in `cache/`. Delete that folder to download again.
+
+## Packages
+
+```{r}
+#| label: packages
+#| message: false
+suppressPackageStartupMessages({
+  library(httr2)
+  library(dplyr)
+  library(stringr)
+  library(purrr)
+  library(tibble)
+  library(readr)
+  library(tidyr)     # complete(): keeps months with no reviewers in the figure
+  library(ggplot2)   # figures
+  library(grid)      # puts two figures into one picture
+})
+```
+
+## Settings
+
+Change these values to adjust the period, the repositories, the AI cues, the first-round wording, what counts as an actual review, or the nudge wording.
+
+```{r}
+#| label: settings
+repos <- c(
+  new = "Bioconductor/BiocContributions",
+  old = "Bioconductor/Contributions"
+)
+
+start_date    <- as.Date("2026-09-01")  # first day of the period to report
+end_date      <- as.Date("2026-12-14")  # last day of the period to report
+lookback_days <- 120                    # extra history used only to number rounds
+
+output_dir    <- "output"
+cache_dir     <- "cache"
+verified_file <- "all_v3.csv"   # the checked copy of reviews.csv (made in Stage 2)
+
+# Bot accounts that GitHub does not label as bots (add logins here if you find some).
+extra_bot_logins <- c("jwokaty", "bioc-issue-bot")
+
+# Text cues for possible AI use. Names are what appears in the output.
+# Each value is a regular expression that is matched without regard to case.
+ai_cues <- c(
+  "Bioconductor Reviews" = "bioconductor reviews",
+  "BiocPkgReviewer"      = "biocpkgreviewer",
+  "Claude"               = "\\bclaude\\b|\\b(opus|sonnet|haiku)[- ]?[0-9]",
+  "Gemini"               = "\\bgemini\\b",
+  "OpenAI"               = "chatgpt|\\bgpt[- ]?[0-9]|openai|\\bcodex\\b",
+  "Copilot"              = "copilot",
+  "LLM"                  = "\\bllms?\\b",
+  "AI (general)"         = "\\bai\\b|artificial intelligence"
+)
+
+# Wording that suggests a first-round review.
+first_round_pattern <- paste(
+  "first review", "initial review", "first round",
+  "thanks? (you )?for (your |the )?(submission|submitting|contribution|Package Review Checklist)",
+  sep = "|"
+)
+
+# What counts as an actual review, as opposed to a nudge or a short reply.
+# A comment looks like a review if it has a heading, or at least this many list
+# items, or at least this many words.
+review_min_words      <- 150
+review_min_list_items <- 3
+
+# Comments with this many words or more are left out of reviews.csv, because a
+# very long comment stops the file from opening in LibreOffice Calc.
+# Comments are never shortened. Rounds are numbered before this step, so they do not change.
+max_words             <- 9000
+
+# Wording of nudges: asking for an update, or saying the issue will be closed without
+# a response. A comment is only called a nudge if it matches and is shorter than
+# review_min_words. (Nudges may be drafted with AI, so they stay in the output.)
+nudge_pattern <- paste(
+  "any updates?", "update on (this|the)", "status update", "checking in",
+  "following up", "friendly reminder",
+  "will be closed", "be closed (if|due)", "close (the|this) issue", "no response",
+  "haven'?t heard", "waiting (on|for) (a |your )?response", "awaiting (a |your )?response",
+  "next step is (on your side|to respond)",
+  sep = "|"
+)
+
+# Comments written by a script, even when they are posted from a real person's
+# account (for example the message that says an accepted package was added to the
+# Bioconductor git repository). A comment whose text matches any of these patterns
+# is treated as a bot comment. Matching ignores case. Add patterns for other
+# generated messages here.
+bot_text_patterns <- c(
+  "has been added to Bioconductor.s\\s+git repository as branch",
+  "your package will be included in the next nightly",
+  "submit your ssh key to bioconductor"
+)
+
+# Stage 3, first and second round analysis (see "Reviews in the first and second round").
+analysis_rounds <- c("first", "second")   # round labels treated as the comprehensive reviews
+
+# Cue names, as written in the ai_cues column, that name a tool or model.
+# Other cues, such as "AI (general)", can also come from a comment that only talks about AI.
+strong_cue_pattern <- "^(Bioconductor Reviews|BiocPkgReviewer|Claude|Gemini|OpenAI|Copilot)"
+
+# Reviews with a cue needed, after at least one review before the first cue, to call a
+# reviewer an "adopter". With fewer, the reviewer is a "possible adopter".
+adopter_min_cue_reviews <- 2
+```
+
+## Helpers
+
+Small pieces used by the sections below.
+
+```{r}
+#| label: helpers
+
+empty_comments <- tibble(
+  repo = character(), comment_id = character(), issue_number = integer(),
+  author = character(), author_type = character(), author_association = character(),
+  created_at = character(), link = character(), body = character()
+)
+```
+
+## 1. Download from GitHub
+
+GitHub returns at most 100 items per page, so the code asks for pages until one is short. The comment id is read from the comment link.
+
+```{r}
+#| label: download-functions
+# Send one request. Stops with a clear message if GitHub refuses it.
+github_request <- function(path, query = list()) {
+  req <- request("https://api.github.com") |>
+    req_url_path_append(path) |>
+    req_url_query(!!!query) |>
+    req_user_agent("bioc-review-activity") |>
+    req_error(is_error = \(resp) FALSE)
+
+  token <- Sys.getenv("GITHUB_PAT")
+  if (nzchar(token)) req <- req_auth_bearer_token(req, token)
+
+  resp <- req_perform(req)
+  status <- resp_status(resp)
+
+  if (status == 403 && identical(resp_header(resp, "x-ratelimit-remaining"), "0")) {
+    reset <- as.POSIXct(as.numeric(resp_header(resp, "x-ratelimit-reset")), origin = "1970-01-01")
+    stop("GitHub rate limit reached. Set GITHUB_PAT to a token, or try again after ",
+         format(reset), ".", call. = FALSE)
+  }
+  if (status >= 400) stop("GitHub returned HTTP ", status, " for ", path, call. = FALSE)
+
+  resp_body_json(resp)
+}
+
+# GitHub returns at most 100 items per page, so keep asking for pages until one
+# comes back with fewer than 100 items.
+github_get_all <- function(path, query = list()) {
+  items <- list()
+  page <- 1
+  repeat {
+    batch <- github_request(path, c(query, list(per_page = 100, page = page)))
+    items <- c(items, batch)
+    if (length(batch) < 100) break
+    page <- page + 1
+  }
+  items
+}
+
+# Turn the raw GitHub comment objects into a table. The comment id is read from
+# the comment link.
+parse_comments <- function(items, repo) {
+  rows <- map_dfr(items, \(x) tibble(
+    repo               = repo,
+    comment_id         = str_extract(x$html_url, "(?<=issuecomment-)\\d+"),
+    issue_number       = as.integer(basename(x$issue_url)),
+    author             = x$user$login %||% NA_character_,
+    author_type        = x$user$type %||% NA_character_,
+    author_association = x$author_association %||% NA_character_,
+    created_at         = x$created_at,
+    link               = x$html_url,
+    body               = x$body %||% ""
+  ))
+  bind_rows(empty_comments, rows)
+}
+
+parse_issues <- function(items, repo) {
+  map_dfr(items, \(x) tibble(
+    repo         = repo,
+    issue_number = as.integer(x$number),
+    issue_author = x$user$login %||% NA_character_,
+    issue_created_at = x$created_at,
+    # Logins of the people assigned to the issue when it was downloaded, separated by ";"
+    issue_assignees  = str_c(map_chr(x$assignees %||% list(), \(a) a$login), collapse = ";")
+  ))
+}
+
+# Comments and issues updated since `since` in every repository.
+download_history <- function(repos, since) {
+  since_text <- format(since, "%Y-%m-%dT00:00:00Z")
+
+  comments <- imap_dfr(repos, \(repo, name) {
+    message("Downloading comments from ", repo)
+    parse_comments(
+      github_get_all(sprintf("repos/%s/issues/comments", repo), list(since = since_text)),
+      repo
+    )
+  })
+
+  issues <- imap_dfr(repos, \(repo, name) {
+    message("Downloading issues from ", repo)
+    items <- github_get_all(sprintf("repos/%s/issues", repo), list(state = "all", since = since_text))
+    items <- Filter(\(x) is.null(x$pull_request), items)   # the issues list also holds pull requests
+    parse_issues(items, repo)
+  })
+
+  list(comments = comments, issues = issues, since = since)
+}
+
+# Use the cached download when it was made for the same start of history.
+load_history <- function(repos, since, cache_file) {
+  if (file.exists(cache_file)) {
+    cached <- readRDS(cache_file)
+    if (identical(cached$since, since) && "issue_assignees" %in% names(cached$issues)) return(cached)
+    message("Settings changed or the cache has no assignees, downloading again.")
+  }
+  history <- download_history(repos, since)
+  saveRDS(history, cache_file)
+  history
+}
+```
+
+## 2. Label comments and number the rounds
+
+Each reviewer comment is first marked as a `review` (it has a heading, several list items, or is long), a `nudge` (short, asks for an update or says the issue will be closed without a response) or `other`. Only reviews count as rounds. A new round starts at a review that is the first on the issue, or that follows a maintainer comment. Reviews in a row belong to the same round. Nudges and other comments stay in the data with the round label `none`. Issues opened before the downloaded history get the round label `unknown`.
+
+```{r}
+#| label: label-functions
+label_actors <- function(comments, issues) {
+  comments |>
+    left_join(issues, by = c("repo", "issue_number")) |>
+    mutate(
+      created = as.POSIXct(created_at, format = "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
+      is_bot = coalesce(author_type == "Bot", FALSE) |
+        str_detect(author, "\\[bot\\]$") |
+        str_to_lower(author) %in% str_to_lower(extra_bot_logins) |
+        coalesce(str_detect(body, regex(str_c(bot_text_patterns, collapse = "|"), ignore_case = TRUE)), FALSE),
+      is_issue_author = !is.na(issue_author) & str_to_lower(author) == str_to_lower(issue_author),
+      # Assigned to this issue (current assignees only). A person who is not assigned can still write a review.
+      is_assigned = map2_lgl(str_to_lower(author), coalesce(issue_assignees, ""),
+                             \(person, assigned) person %in% str_to_lower(strsplit(assigned, ";", fixed = TRUE)[[1]])),
+      actor = case_when(
+        is_bot          ~ "bot",
+        is_issue_author ~ "maintainer",
+        TRUE            ~ "reviewer"
+      ),
+      comment_kind = if_else(actor == "reviewer", classify_comments(body), NA_character_)
+    )
+}
+
+# Only reviewer comments that look like actual reviews are used here; nudges and short
+# replies neither start a round nor split one.
+# A new round starts at a review that is the first on the issue, or that
+# follows a maintainer comment. Reviews in a row belong to the same round.
+# Rounds are only trusted when the issue was opened inside the downloaded history,
+# otherwise earlier comments are missing and the label is "unknown".
+number_rounds <- function(labeled, history_start) {
+  history_start <- as.POSIXct(history_start, tz = "UTC")
+
+  labeled |>
+    filter(actor == "maintainer" | (actor == "reviewer" & comment_kind == "review")) |>
+    arrange(repo, issue_number, created) |>
+    group_by(repo, issue_number) |>
+    mutate(
+      starts_round = actor == "reviewer" & (row_number() == 1 | lag(actor) != "reviewer"),
+      round = cumsum(starts_round)
+    ) |>
+    ungroup() |>
+    mutate(
+      issue_created = as.POSIXct(issue_created_at, format = "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
+      history_complete = !is.na(issue_created) & issue_created >= history_start,
+      round_label = case_when(
+        !history_complete ~ "unknown",
+        round == 1        ~ "first",
+        round == 2        ~ "second",
+        TRUE              ~ "later"
+      )
+    ) |>
+    filter(actor == "reviewer") |>
+    select(repo, comment_id, round, round_label)
+}
+```
+
+## 3. Text cues
+
+For each comment, the names of the AI cues found in its text, and the kind of comment (review, nudge or other).
+
+```{r}
+#| label: cue-functions
+# For each comment, the names of the AI cues found in its text, joined with "; ".
+find_ai_cues <- function(bodies) {
+  if (length(bodies) == 0) return(character())
+  hits <- do.call(cbind, map(ai_cues, \(pattern) str_detect(bodies, regex(pattern, ignore_case = TRUE))))
+  apply(hits, 1, \(row) paste(names(ai_cues)[row], collapse = "; "))
+}
+
+# What each comment is:
+#   "nudge":  short, and asks for an update or warns that the issue will be closed
+#   "review": has a heading, or several list items, or is long
+#   "other":  anything else, such as a short reply
+# The nudge test comes first, so a short nudge with a list is still a nudge.
+classify_comments <- function(bodies) {
+  words       <- str_count(bodies, "\\S+")
+  has_heading <- str_detect(bodies, "(?m)^#{1,6}\\s")
+  list_items  <- str_count(bodies, "(?m)^\\s*(?:[-*+]|\\d+\\.)\\s+")
+
+  is_nudge <- words < review_min_words &
+    str_detect(bodies, regex(nudge_pattern, ignore_case = TRUE))
+  looks_like_review <- has_heading | list_items >= review_min_list_items | words >= review_min_words
+
+  case_when(
+    is_nudge          ~ "nudge",
+    looks_like_review ~ "review",
+    TRUE              ~ "other"
+  )
+}
+```
+
+## 4. Pseudonyms
+
+One id per GitHub username. The username-to-id table is saved so ids stay the same between runs. Keep that file private: it links pseudonyms to real GitHub usernames. You can fill it in yourself (columns `username`, `reviewer_id`). The same section has `scrub_usernames()`, which hides usernames inside comment text.
+
+```{r}
+#| label: pseudonym-functions
+# One id per GitHub username. The username-to-id table is saved so that ids stay
+# the same between runs. You can fill it in yourself (columns: username, reviewer_id).
+# Keep that file private: it links pseudonyms to real GitHub usernames.
+assign_pseudonyms <- function(usernames_in_order, map_file) {
+  wanted <- unique(str_to_lower(usernames_in_order[!is.na(usernames_in_order)]))
+
+  known <- if (file.exists(map_file)) {
+    read_csv(map_file, col_types = "cc", show_col_types = FALSE)
+  } else {
+    tibble(username = character(), reviewer_id = character())
+  }
+  known$username <- str_to_lower(known$username)
+
+  new_users <- setdiff(wanted, known$username)
+  used_numbers <- as.integer(str_extract(known$reviewer_id, "(?<=^R)\\d+"))
+  first_new <- max(c(0L, used_numbers), na.rm = TRUE) + 1L
+
+  added <- tibble(
+    username    = new_users,
+    reviewer_id = sprintf("R%02d", seq(first_new, length.out = length(new_users)))
+  )
+  all_ids <- bind_rows(known, added)
+  write_csv(all_ids, map_file)
+
+  set_names(all_ids$reviewer_id, all_ids$username)
+}
+
+# Usernames also appear inside comment text (@mentions, or written out), which would
+# undo the pseudonyms. This replaces them in the text:
+#   reviewers           -> their id (R01, ...)
+#   issue authors       -> [maintainer]
+#   any other @handle   -> @[user]
+# It only handles GitHub usernames. Real names written in the text are not changed.
+scrub_usernames <- function(text, pseudonyms, maintainer_names) {
+  plain_names <- \(x) x[str_detect(x, "^[A-Za-z0-9-]+$")]
+  # The lookarounds stop "bob" from matching inside "bobby" or "bob-smith".
+  name_rule <- \(name) str_c("(?i)(?<![A-Za-z0-9-])@?", name, "(?![A-Za-z0-9-])")
+
+  reviewers   <- plain_names(names(pseudonyms))
+  maintainers <- plain_names(maintainer_names)
+
+  rules <- c(
+    set_names(unname(pseudonyms[reviewers]), name_rule(reviewers)),
+    set_names(rep("[maintainer]", length(maintainers)), name_rule(maintainers)),
+    c("(?<![A-Za-z0-9])@[A-Za-z0-9-]+" = "@[user]")   # not the @ inside an email address
+  )
+  str_replace_all(text, rules)
+}
+```
+
+## Stage 1: Build the data (automatic, not yet checked)
+
+The labels made here come from rules in the code, so some can be wrong. A person checks them in Stage 2, and nothing is analyzed before that.
+
+### Download and label
+
+The first run downloads the data. Later runs use the cache.
+
+```{r}
+#| label: run-download
+dir.create(output_dir, showWarnings = FALSE)
+dir.create(cache_dir, showWarnings = FALSE)
+
+history_start <- start_date - lookback_days
+history <- load_history(repos, history_start, file.path(cache_dir, "history.rds"))
+
+# Label everything downloaded, then keep reviewer comments inside the period.
+labeled <- label_actors(history$comments, history$issues)
+rounds  <- number_rounds(labeled, history_start)
+
+period_reviews <- labeled |>
+  filter(actor == "reviewer",
+         as.Date(created) >= start_date, as.Date(created) <= end_date) |>
+  left_join(rounds, by = c("repo", "comment_id")) |>
+  arrange(created)
+```
+
+### Pseudonyms
+
+```{r}
+#| label: run-pseudonyms
+# Pseudonyms for the reviewers in the period, in order of first appearance.
+# The file keeps the same pseudonym for the same person on later runs. Keep it private.
+pseudonyms <- assign_pseudonyms(
+  period_reviews$author,
+  file.path(output_dir, "reviewer_pseudonyms_PRIVATE.csv")
+)
+pseudonym_of <- function(username) unname(pseudonyms[str_to_lower(username)])
+```
+
+### One row per reviewer comment (reviews.csv)
+
+The `comment_text` column holds the comment with GitHub usernames replaced: reviewers by their id, issue authors by `[maintainer]`, and any other @handle by `@[user]`. This only handles GitHub usernames, so check a sample before sharing the file. Real names written in the text are not changed. Comments are never shortened. A comment with `max_words` (9,000) words or more is left out of the table, because it would not open in LibreOffice Calc; the chunk below lists any that were left out.
+
+```{r}
+#| label: run-tables
+# Issue authors who are not reviewers; their usernames are hidden in the comment text.
+maintainer_names <- setdiff(str_to_lower(na.omit(history$issues$issue_author)), names(pseudonyms))
+
+# One row per review in the period.
+reviews <- period_reviews |>
+  transmute(
+    reviewer_id      = pseudonym_of(author),
+    is_assigned,                                   # TRUE when the reviewer is assigned to this issue
+    repo             = names(repos)[match(repo, repos)],
+    issue_number,
+    comment_id,
+    link,
+    date             = as.Date(created),
+    month            = format(date, "%Y-%m"),
+    comment_kind,                                  # review, nudge or other
+    round, round_label = coalesce(round_label, "none"),   # "none" for nudges and other comments
+    first_round_hint = str_detect(body, regex(first_round_pattern, ignore_case = TRUE)),
+    ai_cues          = find_ai_cues(body),
+    words            = str_count(body, "\\S+"),
+    author_association,
+    comment_text     = scrub_usernames(body, pseudonyms, maintainer_names)
+  )
+
+# Leave out very long comments (see max_words). The comment text itself is not changed.
+left_out_long <- filter(reviews, words >= max_words)
+reviews       <- filter(reviews, words <  max_words)
+if (nrow(left_out_long) > 0) {
+  message(nrow(left_out_long), " comment(s) with ", max_words, " or more words left out of reviews.csv:")
+  print(select(left_out_long, reviewer_id, repo, issue_number, comment_id, words, link))
+}
+
+# Written for the human review in Stage 2. Nothing is analyzed before that.
+write_csv(reviews, file.path(output_dir, "reviews.csv"), na = "")
+```
+
+### Checks to help you review the data
+
+These use the automatic data from Stage 1 only. They help whoever does Stage 2 decide what to correct. They are not results.
+
+#### Totals (automatic labels)
+
+```{r}
+#| label: check-totals
+tibble(
+  period   = paste(format(start_date), "to", format(end_date)),
+  comments = nrow(reviews),
+  n_review = sum(reviews$comment_kind == "review"),
+  n_nudge  = sum(reviews$comment_kind == "nudge"),
+  n_other  = sum(reviews$comment_kind == "other")
+) |> knitr::kable()
+```
+
+#### Kinds of comments in the period
+
+A `review` looks like an actual review. Nudges and other comments are kept but do not count as rounds or as reviews in the summary.
+
+```{r}
+#| label: check-kinds
+count(reviews, comment_kind) |> knitr::kable()
+```
+
+## Stage 2: Human review
+
+**Stop here. Check the data before running anything below.** The labels in `reviews.csv` were made by rules in the code, and rules make mistakes. A person has to check them first.
+
+1.  Open `output/reviews.csv`. In a spreadsheet, import it as UTF-8, comma separated, with `"` as the text delimiter. In RStudio, `View(reviews)` also works.
+2.  Compare each row with its `comment_text`:
+    -   `comment_kind` is right: `review` (an actual review), `nudge` or `other`.
+    -   `round` and `round_label` are right for each review (`first`, `second`, `later`, or `unknown` when the history is incomplete). Nudges and other comments use `none`.
+3.  Change only the values that are wrong, and only in those three columns. Do not change the other columns, the row order or the comment ids. If a spreadsheet turns the long comment ids into numbers like 4.9E+09, the ids are damaged, and Stage 3 will say so.
+4.  Save the corrected copy in `output/` under the name in `verified_file` (use a new name such as `all_v3.csv` for a later round and change the setting). Do not overwrite `reviews.csv`: Stage 1 makes it again each time it runs, and keeping it lets you compare.
+5.  Short comments that only link to a review elsewhere count as `other` by the rules, because they have no headings or list. Change them to `review` if you consider them one.
+
+## Stage 3: Analysis of the verified data
+
+Every label below comes from the checked file (`verified_file`). `reviews.csv` is used only to count how many comments have not been checked yet and, if the checked file has no `is_assigned` column, to take that column from GitHub data by `comment_id`.
+
+### Load and check the verified file
+
+The chunk stops with a message if the file is missing or has invalid values. These checks find typing mistakes and damaged ids. They do not replace your review.
+
+```{r}
+#| label: load-verified
+verified_path  <- file.path(getwd(), output_dir, verified_file)
+automatic_path <- file.path(getwd(), output_dir, "reviews.csv")
+
+if (!file.exists(verified_path)) {
+  stop("Stage 2 is not finished: ", verified_path, " does not exist. Check ",
+       automatic_path, ", save the corrected copy under that name, and run this chunk again.",
+       call. = FALSE)
+}
+
+# comment_id is read as text: the ids are too long for a spreadsheet to keep as numbers.
+reviews_verified <- read_csv(
+  verified_path,
+  col_types = cols(
+    comment_id = col_character(), month = col_character(),
+    issue_number = col_integer(), round = col_integer(), date = col_date(),
+    .default = col_guess()
+  )
+)
+
+# is_assigned comes from GitHub and is not a label you check. If your checked file was made before
+# this column existed, it is taken from reviews.csv, matched by comment_id.
+if (!"is_assigned" %in% names(reviews_verified) && file.exists(automatic_path)) {
+  assigned_by_id <- read_csv(automatic_path, col_types = cols(.default = col_character()),
+                             col_select = any_of(c("comment_id", "is_assigned")))
+  if ("is_assigned" %in% names(assigned_by_id)) {
+    reviews_verified <- left_join(reviews_verified, assigned_by_id, by = "comment_id")
+    message("is_assigned was not in ", verified_file, "; it was taken from reviews.csv by comment_id.")
+  }
+}
+
+required_columns <- c("reviewer_id", "is_assigned", "repo", "issue_number", "comment_id", "date",
+                      "comment_kind", "round", "round_label", "ai_cues")
+missing_columns <- setdiff(required_columns, names(reviews_verified))
+if (length(missing_columns) > 0) {
+  stop(verified_file, " is missing columns: ", paste(missing_columns, collapse = ", "),
+       if ("is_assigned" %in% missing_columns) ". reviews.csv has no is_assigned either: delete cache/history.rds and run Stage 1 again." else "",
+       call. = FALSE)
+}
+
+# An empty cell is read as NA, but Stage 1 used "" for "no AI cue".
+reviews_verified <- mutate(reviews_verified, ai_cues = coalesce(ai_cues, ""),
+                           is_assigned = as.logical(is_assigned))
+
+# Rows with a value that makes no sense. Each filter below finds one kind of problem.
+kinds  <- c("review", "nudge", "other")
+labels <- c("first", "second", "later", "unknown", "none")
+
+problems <- bind_rows(
+  filter(reviews_verified, !comment_kind %in% kinds) |>
+    mutate(problem = "comment_kind is not review, nudge or other"),
+  filter(reviews_verified, !round_label %in% labels) |>
+    mutate(problem = "round_label is not first, second, later, unknown or none"),
+  filter(reviews_verified, comment_kind %in% "review", round_label %in% "none") |>
+    mutate(problem = "a review needs a round_label other than none"),
+  filter(reviews_verified, !comment_kind %in% "review", !round_label %in% "none") |>
+    mutate(problem = "only reviews have a round_label; use none"),
+  filter(reviews_verified,
+         (round_label %in% "first"  & !coalesce(round == 1L, FALSE)) |
+         (round_label %in% "second" & !coalesce(round == 2L, FALSE)) |
+         (round_label %in% "later"  & !coalesce(round >= 3L, FALSE))) |>
+    mutate(problem = "round and round_label do not agree"),
+  filter(reviews_verified, !coalesce(str_detect(comment_id, "^[0-9]+$"), FALSE)) |>
+    mutate(problem = "comment_id was changed (a spreadsheet may have rewritten it)"),
+  filter(reviews_verified, duplicated(comment_id) | duplicated(comment_id, fromLast = TRUE)) |>
+    mutate(problem = "comment_id appears more than once"),
+  filter(reviews_verified, is.na(date)) |>
+    mutate(problem = "date is missing or not written as year-month-day"),
+  filter(reviews_verified, is.na(is_assigned)) |>
+    mutate(problem = "is_assigned must be TRUE or FALSE")
+) |>
+  select(comment_id, issue_number, problem)
+
+if (nrow(problems) > 0) {
+  stop(nrow(problems), " problems in ", verified_file, ". The first ones:\n",
+       paste(capture.output(print(head(problems, 10))), collapse = "\n"),
+       "\nThe full list is in the object `problems`. Fix them in the file and run this chunk again.",
+       call. = FALSE)
+}
+
+# Comments that Stage 1 found but that are not in the checked file have not been reviewed.
+# They are left out of the analysis.
+not_yet_reviewed <- character()
+if (file.exists(automatic_path)) {
+  automatic_ids <- read_csv(automatic_path, col_types = cols(.default = col_character()),
+                            col_select = comment_id)$comment_id
+  not_yet_reviewed <- setdiff(automatic_ids, reviews_verified$comment_id)
+  not_in_automatic <- setdiff(reviews_verified$comment_id, automatic_ids)
+  if (length(not_in_automatic) > 0) {
+    message(length(not_in_automatic), " comments in ", verified_file,
+            " are not in reviews.csv (it was probably made again with other settings).")
+  }
+}
+if (length(not_yet_reviewed) > 0) {
+  warning(length(not_yet_reviewed), " comments in reviews.csv are not in ", verified_file,
+          ". They have not been reviewed and are left out of the analysis.", call. = FALSE)
+}
+
+tibble(
+  verified_file    = verified_file,
+  rows             = nrow(reviews_verified),
+  problems         = nrow(problems),
+  not_yet_reviewed = length(not_yet_reviewed)
+) |> knitr::kable()
+```
+
+### Reviewer summary
+
+```{r}
+#| label: run-summary
+# Earliest and latest date in a set of dates, or NA when the set is empty.
+first_date <- \(d) if (length(d) > 0) min(d) else as.Date(NA)
+last_date  <- \(d) if (length(d) > 0) max(d) else as.Date(NA)
+
+# One row per reviewer, from the checked data. "reviews" counts only comments that look like actual reviews.
+# The AI columns count only reviews in the analysis rounds (first and second by default), because those are the
+# reviews whose cues were checked by hand. Nudges, other comments and later rounds are not counted.
+# A keyword is a cue only: it does not show that the reviewer used AI.
+reviewer_summary <- reviews_verified |>
+  group_by(reviewer_id) |>
+  summarise(
+    reviews          = sum(comment_kind == "review"),
+    ever_assigned    = any(is_assigned),              # assigned to at least one of the issues they commented on
+    reviews_assigned = sum(comment_kind == "review" & is_assigned),
+    reviews_not_assigned = sum(comment_kind == "review" & !is_assigned),
+    nudges           = sum(comment_kind == "nudge"),
+    other_comments   = sum(comment_kind == "other"),
+    issues_reviewed  = n_distinct(paste(repo, issue_number)[comment_kind == "review"]),
+    first_round      = sum(round_label == "first"),
+    second_round     = sum(round_label == "second"),
+    later_rounds     = sum(round_label == "later"),
+    unknown_round    = sum(round_label == "unknown"),
+    first_review     = first_date(date[comment_kind == "review"]),
+    last_review      = last_date(date[comment_kind == "review"]),
+    ai_cue_comments  = sum(comment_kind == "review" & round_label %in% analysis_rounds & ai_cues != ""),
+    first_ai_cue     = first_date(date[comment_kind == "review" & round_label %in% analysis_rounds & ai_cues != ""]),
+    .groups = "drop"
+  ) |>
+  mutate(share_of_all_reviews = round(reviews / sum(reviews), 3)) |>
+  arrange(desc(reviews))
+
+write_csv(reviewer_summary, file.path(output_dir, "reviewers_summary_verified.csv"), na = "")
+```
+
+### Results
+
+-   `reviews` - total reviews by reviewer
+-   `ever_assigned` - reviewer was assigned to an issue they commented on
+-   `reviews_assigned` - review a package whose issue they were assigned to
+-   `reviews_not_assigned` - reviewer reviewed a package not assigned to
+-   `issues_reviewed` - unique issues where reviewer reviewed
+-   `later_rounds` - rounds not identified as `first`, `second` (or `unknown`)
+-   `unknown_round` - rounds that could not be identified as `first`, `second`, or `later`
+-   `ai_cue_comments` - first and second round reviews with an AI cue (a keyword match, checked by hand; not proof of AI use)
+-   `first_ai_cue` - date of the first of those reviews
+
+```{r}
+#| label: show-summary
+knitr::kable(reviewer_summary)
+```
+
+#### Reviews by assigned and not assigned reviewers
+
+"Assigned" means the person is an assignee of the issue they commented on. A review from a person who is not assigned is an informal review, reported separately so it does not change the picture of assigned reviewers.
+
+```{r}
+#| label: show-assigned
+tibble(
+  group   = c("assigned to the issue", "not assigned"),
+  reviews = c(sum(reviewer_summary$reviews_assigned), sum(reviewer_summary$reviews_not_assigned)),
+  people  = c(sum(reviewer_summary$reviews_assigned > 0), sum(reviewer_summary$reviews_not_assigned > 0))
+) |> knitr::kable()
+```
+
+#### First rows of the verified table (without the comment text)
+
+```{r}
+#| label: show-reviews
+knitr::kable(head(select(reviews_verified, -comment_text), 20))
+```
+
+#### Totals
+
+```{r}
+#| label: show-totals
+tibble(
+  period                      = paste(format(start_date), "to", format(end_date)),
+  reviews                     = sum(reviewer_summary$reviews),
+  reviewers                   = nrow(reviewer_summary),
+  median_reviews_per_reviewer = median(reviewer_summary$reviews),
+  largest_share_by_one_person = max(reviewer_summary$share_of_all_reviews)
+) |> knitr::kable()
+```
+
+### Reviews in the first and second round
+
+The first and second review of a package are the most comprehensive and take the most time and effort, so reviewers may be more likely to use an AI tool then. This section uses only reviews in the rounds listed in `analysis_rounds` (first and second by default). Only comments labelled `review` count. Nudges and other comments have no round, so a cue in them is left out here.
+
+A cue is a keyword match, not proof of AI use. A **strong cue** names a tool or model (see `strong_cue_pattern`). A weaker cue, such as "AI (general)", can also come from a reviewer who only writes about AI, for example about the AI policy. Reviewers are put in groups twice, once counting any cue and once counting only strong cues.
+
+**Who counts as a reviewer.** A person with at least one comment labelled `review`, or who is assigned to an issue they commented on. People who only wrote nudges or other comments, and are not assigned, are commenters and are left out of this section.
+
+```{r}
+#| label: rounds-data
+# One row per review, with two yes/no columns: any cue, and a cue that names a tool or model.
+review_rows <- reviews_verified |>
+  filter(comment_kind == "review") |>
+  mutate(
+    any_cue    = ai_cues != "",
+    strong_cue = map_lgl(str_split(ai_cues, "; "),
+                         \(cues) any(str_detect(cues, strong_cue_pattern)))
+  )
+
+# The reviews in the rounds being analyzed.
+reviews_in_rounds <- filter(review_rows, round_label %in% analysis_rounds)
+```
+
+#### Cue rate by round
+
+Only the rounds in `analysis_rounds` are shown, because only the first and second round reviews were coded. "Showing tool use" means the review has a strong cue. The table counts both reviews and reviewers, because one reviewer can write many reviews. `percent_of_reviews_showing_tool_use` is the percent of the reviews in that round that show tool use. It is not a percent of reviewers.
+
+```{r}
+#| label: rounds-compare
+cue_by_round <- reviews_in_rounds |>
+  mutate(round = factor(round_label, levels = analysis_rounds)) |>
+  group_by(round) |>
+  summarise(
+    reviews                    = n(),
+    reviewers                  = n_distinct(reviewer_id),
+    reviews_showing_tool_use   = sum(strong_cue),
+    percent_of_reviews_showing_tool_use = round(100 * mean(strong_cue)),
+    reviewers_showing_tool_use = n_distinct(reviewer_id[strong_cue]),
+    .groups = "drop"
+  )
+
+knitr::kable(cue_by_round)
+
+# The reviewer who wrote the most of the reviews showing tool use.
+top_reviewer <- reviews_in_rounds |>
+  filter(strong_cue) |>
+  count(reviewer_id, sort = TRUE) |>
+  slice(1)
+```
+
+In these rounds, `r top_reviewer$reviewer_id` wrote `r top_reviewer$n` of the `r sum(cue_by_round$reviews_showing_tool_use)` reviews showing tool use, so one reviewer is a large part of the result.
+
+#### Groups of reviewers
+
+Each reviewer is put in one group, from the dates of their reviews in the analysis rounds and whether each review has a cue. A review on the same day as the first cue does not count as before it.
+
+-   **No first or second round review**: an assigned reviewer with no review in these rounds.
+-   **No sign of tool use**: reviews, but none with a cue.
+-   **Tool use from their first review**: the first review with a cue is also the first review, so there is no earlier review to compare with.
+-   **Possible adopter**: at least one review before the first cue, and only one review with a cue so far.
+-   **Adopter**: at least one review before the first cue, and at least `adopter_min_cue_reviews` reviews with a cue.
+
+```{r}
+#| label: adopter-functions
+adopter_group <- function(dates, has_cue, min_cue_reviews = adopter_min_cue_reviews) {
+  if (length(dates) == 0) return("no review in analysis rounds")
+  if (!any(has_cue))      return("no cue")
+
+  first_cue <- min(dates[has_cue])
+  if (!any(dates < first_cue)) return("cue from the start")
+
+  if (sum(has_cue) >= min_cue_reviews) "adopter" else "possible adopter"
+}
+```
+
+```{r}
+#| label: rounds-reviewers
+# One row per reviewer, using only reviews in the analysis rounds.
+reviewer_rounds <- reviews_in_rounds |>
+  group_by(reviewer_id) |>
+  summarise(
+    reviews                  = n(),
+    cue_reviews              = sum(any_cue),
+    strong_cue_reviews       = sum(strong_cue),
+    first_review             = first_date(date),
+    first_cue                = first_date(date[any_cue]),
+    first_strong_cue         = first_date(date[strong_cue]),
+    days_to_first_cue        = as.numeric(first_cue - first_review),
+    reviews_before_first_cue = if (is.na(first_cue)) NA_integer_ else sum(date < first_cue),
+    # Of the reviews from the first cue on, the share that has a cue.
+    cue_share_from_first_cue = if (is.na(first_cue)) NA_real_ else round(cue_reviews / sum(date >= first_cue), 2),
+    days_to_first_strong_cue        = as.numeric(first_strong_cue - first_review),
+    reviews_before_first_strong_cue = if (is.na(first_strong_cue)) NA_integer_ else sum(date < first_strong_cue),
+    # Of the reviews from the first tool use on, the percent that show tool use.
+    percent_showing_since_first_use = if (is.na(first_strong_cue)) NA_real_ else round(100 * strong_cue_reviews / sum(date >= first_strong_cue)),
+    group_any_cue            = adopter_group(date, any_cue),
+    group_strong_cue         = adopter_group(date, strong_cue),
+    .groups = "drop"
+  )
+
+# Who counts as a reviewer: a person with at least one review, or assigned to an issue they commented on.
+# Everyone else only wrote nudges or other comments and is left out.
+reviewer_ids <- reviews_verified |>
+  group_by(reviewer_id) |>
+  summarise(is_reviewer = any(comment_kind == "review") | any(is_assigned), .groups = "drop") |>
+  filter(is_reviewer)
+
+# Add the reviewers who have no review in these rounds, so every reviewer has a row.
+reviewer_rounds_all <- reviewer_ids |>
+  select(reviewer_id) |>
+  left_join(reviewer_rounds, by = "reviewer_id") |>
+  mutate(
+    across(c(reviews, cue_reviews, strong_cue_reviews), \(x) coalesce(x, 0L)),
+    across(c(group_any_cue, group_strong_cue), \(x) coalesce(x, "no review in analysis rounds"))
+  ) |>
+  arrange(desc(reviews), reviewer_id)
+
+# Plain-language names for the groups (strong cue only).
+group_labels <- c(
+  "no cue"                       = "No sign of tool use",
+  "cue from the start"           = "Tool use from their first review",
+  "adopter"                      = sprintf("Adopter: tool use started later, in %d or more reviews", adopter_min_cue_reviews),
+  "possible adopter"             = "Possible adopter: tool use started later, in fewer reviews so far",
+  "no review in analysis rounds" = "No first or second round review"
+)
+
+# The table that is saved and shown: strong cue only, plain column names.
+reviewer_table <- reviewer_rounds_all |>
+  transmute(
+    reviewer_id,
+    first_and_second_round_reviews  = reviews,
+    reviews_showing_tool_use        = strong_cue_reviews,
+    date_of_first_review            = first_review,
+    date_of_first_tool_use          = first_strong_cue,
+    days_until_first_tool_use       = days_to_first_strong_cue,
+    reviews_before_first_tool_use   = reviews_before_first_strong_cue,
+    percent_showing_tool_use_since_first_use = percent_showing_since_first_use,
+    group                           = unname(group_labels[group_strong_cue])
+  )
+
+write_csv(reviewer_table, file.path(output_dir, "reviewers_summary_rounds12.csv"), na = "")
+```
+
+#### Commenters left out
+
+These people wrote no review and are not assigned to the issues they commented on, so they are not counted as reviewers.
+
+```{r}
+#| label: rounds-commenters
+commenters <- reviews_verified |>
+  filter(!reviewer_id %in% reviewer_ids$reviewer_id) |>
+  count(reviewer_id, name = "comments")
+
+knitr::kable(commenters)
+```
+
+```{r}
+#| label: rounds-groups
+# Reviewers by group, counting only strong cues (reviews that show use of an AI tool).
+reviewer_rounds_all |>
+  filter(group_strong_cue %in% names(group_labels)) |>
+  mutate(group = factor(group_labels[group_strong_cue], levels = group_labels)) |>
+  group_by(group) |>
+  summarise(reviewers = n(), who = str_c(reviewer_id, collapse = ", "), .groups = "drop") |>
+  knitr::kable()
+```
+
+```{r}
+#| label: rounds-groups-notes
+differs_by_cue   <- filter(reviewer_rounds_all, group_any_cue != group_strong_cue)$reviewer_id
+```
+
+Counting any cue, which also includes the bare words "AI" and "LLM", changes the group only for `r str_c(differs_by_cue, collapse = ", ")`.
+
+#### Reviewers with a review in the analysis rounds
+
+```{r}
+#| label: rounds-table
+knitr::kable(filter(reviewer_table, first_and_second_round_reviews > 0))
+```
+
+#### Figure: First disclosure of AI tool or model use by reviewers per month
+
+The top panel counts the reviewers whose first review showing AI tool use (a strong cue) was in each month. The number under each month is the running total, the reviewers who have shown AI tool use so far. The bottom panel is one bar with all reviewers who have a first or second round review, split into the groups above. The last month is usually not complete, so its label says up to which day the data goes.
+
+```{r}
+#| label: rounds-figure
+#| fig-width: 13.33
+#| fig-height: 8
+#| fig-dpi: 150
+pastel1 <- scales::brewer_pal(palette = "Pastel1")(8)
+
+# ---- Top panel: new reviewers showing AI tool use, per month -------------------
+
+# The first month of the data to the last, with a label for each.
+all_months <- seq(
+  as.Date(format(min(reviews_in_rounds$date), "%Y-%m-01")),
+  as.Date(format(max(reviews_in_rounds$date), "%Y-%m-01")),
+  by = "month"
+)
+month_labels <- format(all_months, "%b")
+# The last month is partial: say up to which day.
+month_labels[length(month_labels)] <- paste0(
+  month_labels[length(month_labels)], " 1-", as.integer(format(max(reviews_in_rounds$date), "%d"))
+)
+
+# For each reviewer, the month of their first review showing AI tool use.
+first_tool_use <- reviews_in_rounds |>
+  filter(strong_cue) |>
+  group_by(reviewer_id) |>
+  summarise(month = as.Date(format(min(date), "%Y-%m-01")), .groups = "drop")
+
+new_per_month <- first_tool_use |>
+  count(month, name = "new_reviewers") |>
+  complete(month = all_months, fill = list(new_reviewers = 0L)) |>   # keep months with 0
+  arrange(month) |>
+  mutate(
+    total_so_far = cumsum(new_reviewers),
+    axis_label   = paste0(month_labels, "\n", total_so_far, " so far")
+  )
+
+whole_numbers <- function(limits) {
+  breaks <- pretty(limits)
+  breaks[breaks == round(breaks)]
+}
+
+plot_theme <- theme_bw(base_size = 20) +
+  theme(axis.text  = element_text(size = 18, colour = "black"),
+        axis.title = element_text(size = 20),
+        plot.title = element_text(size = 22),
+        plot.title.position = "plot",
+        panel.grid.minor = element_blank())
+
+when_plot <- ggplot(new_per_month, aes(factor(month), new_reviewers)) +
+  geom_col(fill = pastel1[2], width = 0.6) +
+  geom_text(aes(label = new_reviewers), vjust = -0.4, size = 20 / .pt) +
+  scale_x_discrete(labels = new_per_month$axis_label) +
+  scale_y_continuous(breaks = whole_numbers, expand = expansion(mult = c(0, 0.12))) +
+  labs(x = "Month of first review disclosing AI tool or model use",
+       y = "Reviewers",
+       title = "Month of first disclosure of AI tool or model use") +
+  plot_theme +
+  theme(panel.grid.major.x = element_blank())
+
+# ---- Bottom panel: reviewers by group, as one bar -----------------------------
+
+# Short group names for the figure, in the order they appear along the bar.
+figure_group_names <- c(
+  "cue from the start" = "AI tool or model\ndisclosure at start",
+  "adopter"            = "Adopter",
+  "possible adopter"   = "Possible adopter",
+  "no cue"             = "No AI tool or model disclosure"
+)
+figure_group_colours <- setNames(
+  c(pastel1[2], pastel1[3], pastel1[5], "#E5E5E5"),
+  figure_group_names
+)
+
+group_counts <- reviewer_rounds_all |>
+  filter(group_strong_cue %in% names(figure_group_names)) |>   # reviewers with a first or second round review
+  count(group_strong_cue, name = "n") |>
+  mutate(label = factor(figure_group_names[group_strong_cue], levels = figure_group_names)) |>
+  arrange(label) |>
+  # where each group starts and ends along the bar
+  mutate(end = cumsum(n), start = end - n, middle = (start + end) / 2)
+
+n_reviewers_in_figure <- sum(group_counts$n)
+bar_height <- 0.7    # make this smaller for a thinner bar (keep it above about 0.5 so the numbers fit)
+
+
+how_many_plot <- ggplot(group_counts) +
+  geom_rect(aes(xmin = start, xmax = end, ymin = 0, ymax = bar_height, fill = label),
+            colour = "white", linewidth = 1) +
+  geom_text(aes(middle, bar_height / 2, label = n), size = 24 / .pt) +        # count inside each part
+  geom_text(aes(middle, bar_height + 0.06, label = label), size = 18 / .pt,   # group name above it
+            vjust = 0, lineheight = 0.9) +
+  scale_fill_manual(values = figure_group_colours, guide = "none") +
+  scale_x_continuous(breaks = seq(0, n_reviewers_in_figure, 3), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(0, 1.6), expand = c(0, 0)) +
+  labs(x = sprintf("Number of reviewers (%d with a first or second round review)", n_reviewers_in_figure),
+       y = NULL,
+       title = "Reviewers by disclosure group") +
+  plot_theme +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(),
+        panel.grid = element_blank())
+
+# ---- Both panels in one picture; the numbers are the relative panel heights ------
+
+grid.newpage()
+pushViewport(viewport(layout = grid.layout(2, 1, heights = unit(c(1.3, 0.9), "null"))))
+print(when_plot,     vp = viewport(layout.pos.row = 1, layout.pos.col = 1))
+print(how_many_plot, vp = viewport(layout.pos.row = 2, layout.pos.col = 1))
+```
+
+For the caption:
+
+For each reviewer, AI use disclosures were counted before and after the initial disclosure. 'AI tool or model disclosure from start' indicates the first review at the started of the period includes a disclosure. 'Adopters' and 'possible adopters' have no disclosures initially but disclose later; however, 'possible adopters' have only 1 disclosure. 'No AI tool or model disclosure' does not mean AI tools or models were not used.
+
+#### Figure: Reviews per month, with and without disclosing AI tool or model use
+
+This figure counts reviews, not reviewers. For each month there are two bars. The left bar is the reviews showing AI tool use (a strong cue). The reviews written by the reviewer with the most of them (`top_reviewer`, found above) are shown separately at the bottom of that bar, because one reviewer is a large part of the result. The right bar is the reviews with no sign of AI tool use. Numbers on the bars are counts, and the number above each bar is its total.
+
+```{r}
+#| label: rounds-reviews-figure
+#| fig-width: 13.33
+#| fig-height: 7.5
+#| fig-dpi: 150
+# Names of the three kinds of review, used in the legend.
+top_name <- top_reviewer$reviewer_id
+review_kinds <- c(
+  sprintf("Reviews disclosing AI tool use (%s)", top_name),
+  "Reviews disclosing AI tool or model use (other reviewers)",
+  "Reviews with no AI tool or model disclosure"
+)
+
+# Reviews per month and kind. complete() keeps combinations with 0 reviews.
+reviews_per_month <- reviews_in_rounds |>
+  mutate(
+    month = as.Date(format(date, "%Y-%m-01")),
+    kind  = case_when(
+      !strong_cue               ~ review_kinds[3],
+      reviewer_id == top_name   ~ review_kinds[1],
+      TRUE                      ~ review_kinds[2]
+    )
+  ) |>
+  count(month, kind, name = "reviews") |>
+  complete(month = all_months, kind = review_kinds, fill = list(reviews = 0L)) |>
+  mutate(month_number = match(month, all_months),
+         kind         = factor(kind, levels = review_kinds),
+         bar          = if_else(kind == review_kinds[3], "no sign", "tool use")) |>
+  # Stack the reviews showing AI tool use: the top reviewer at the bottom, the others above.
+  arrange(month_number, bar, kind) |>
+  group_by(month_number, bar) |>
+  mutate(
+    bottom = cumsum(reviews) - reviews,
+    top    = cumsum(reviews),
+    left   = month_number + if_else(bar == "tool use", -0.4, 0.02),
+    right  = month_number + if_else(bar == "tool use", -0.02, 0.4)
+  ) |>
+  ungroup()
+
+# Total of each bar, printed above it.
+bar_totals <- reviews_per_month |>
+  group_by(month_number, bar) |>
+  summarise(total = sum(reviews), middle = (first(left) + first(right)) / 2, .groups = "drop")
+
+ggplot() +
+  geom_rect(data = filter(reviews_per_month, reviews > 0),
+            aes(xmin = left, xmax = right, ymin = bottom, ymax = top, fill = kind),
+            colour = "white", linewidth = 0.6) +
+  # total above each bar
+  geom_text(data = bar_totals, aes(middle, total, label = total), vjust = -0.4, size = 18 / .pt) +
+  # count inside each part of the left bar (parts with at least 4 reviews)
+  geom_text(data = filter(reviews_per_month, reviews >= 4, bar == "tool use"),
+            aes((left + right) / 2, (bottom + top) / 2, label = reviews), size = 18 / .pt) +
+  scale_fill_brewer(palette = "Pastel1") +
+  scale_x_continuous(breaks = seq_along(all_months), labels = month_labels) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(x = "Month", y = "Number of reviews", fill = NULL,
+       title = "Reviews per month, with and without disclosing AI tool or model use") +
+  guides(fill = guide_legend(nrow = 3)) +
+  plot_theme +
+  theme(plot.title = element_text(size = 24),
+        legend.position = "top", legend.justification = "left",
+        legend.text = element_text(size = 18),
+        panel.grid.major.x = element_blank())
+```
+
+#### Figure: first AI tool or model named in reviews
+
+One bar for each AI tool or model, from the reviews of the analysis rounds. Each review is counted once, under the first tool it names in `ai_cues` (the cues are listed in a fixed order, so this is the first one listed). The bar is the number of reviews, and the label also gives the number of reviewers who wrote them. The bars add up to the number of reviews showing tool use. The bare words "AI" and "LLM" are left out because they do not name a tool. A cue such as "Claude Opus 5.5" counts as Claude.
+
+```{r}
+#| label: rounds-tools-figure
+#| fig-width: 13.33
+#| fig-height: 6
+#| fig-dpi: 150
+# The tools to count: the names in `ai_cues` that match strong_cue_pattern.
+tool_names <- names(ai_cues)[str_detect(names(ai_cues), strong_cue_pattern)]
+
+# The first tool named in each review. `ai_cues` lists the cues in a fixed order,
+# so the first cue that names a tool is the first one listed.
+# A cue such as "Claude Opus 5.5" counts as Claude. Reviews with no tool are left out.
+first_tool_per_review <- reviews_in_rounds |>
+  mutate(
+    tool = map_chr(str_split(ai_cues, "; "), function(cues) {
+      named <- cues[str_detect(cues, strong_cue_pattern)]
+      if (length(named) == 0) return(NA_character_)
+      tool_names[str_starts(named[1], fixed(tool_names))][1]
+    })
+  ) |>
+  filter(!is.na(tool))
+
+tools_named <- first_tool_per_review |>
+  group_by(tool) |>
+  summarise(reviews = n(), reviewers = n_distinct(reviewer_id), .groups = "drop") |>
+  arrange(reviews) |>
+  mutate(
+    tool  = factor(tool, levels = tool),     # smallest first, so the largest bar is at the top
+    label = sprintf("%d %s, %d %s",
+                    reviews,   if_else(reviews == 1,   "review",   "reviews"),
+                    reviewers, if_else(reviewers == 1, "reviewer", "reviewers"))
+  )
+
+disclosure <- paste0("Note: %d of %d first and second round reviews disclosed AI usage. ",
+                     "Other reviews may or may not have used AI.")
+ggplot(tools_named, aes(reviews, tool)) +
+  geom_col(fill = pastel1[2], width = 0.65) +
+  geom_text(aes(label = label), hjust = -0.05, size = 18 / .pt) +
+  scale_x_continuous(breaks = whole_numbers, expand = expansion(mult = c(0, 0.55))) +
+  labs(x = "Number of reviews disclosing AI usage", y = NULL,
+       title = "AI tool or model disclosed in first or second round reviews",
+       subtitle = sprintf(disclosure,
+                          nrow(first_tool_per_review), nrow(reviews_in_rounds))) +
+  plot_theme +
+  theme(plot.title = element_text(size = 24), plot.subtitle = element_text(size = 18),
+        panel.grid.major.y = element_blank())
+```
+
+## Files written to `output/`
+
+-   `reviews.csv`: one row per reviewer comment, with automatic labels (Stage 1). Not checked.
+-   `reviewer_pseudonyms_PRIVATE.csv`: links ids to GitHub usernames. Do not share it.
+-   The checked copy of `reviews.csv` (the file named in `verified_file`), made by you in Stage 2.
+-   `reviewers_summary_verified.csv`: one row per reviewer, from the checked file (Stage 3).
+-   `reviewers_summary_rounds12.csv`: one row per reviewer, from first and second round reviews only, with the reviewer group (Stage 3).
