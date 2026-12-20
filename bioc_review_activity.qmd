@@ -1085,7 +1085,7 @@ ggplot() +
   scale_x_continuous(breaks = seq_along(all_months), labels = month_labels) +
   scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
   labs(x = "Month", y = "Number of reviews", fill = NULL,
-       title = "Reviews per month, with and without disclosing AI tool or model use") +
+       title = "Reviews per month: with and without AI tool use") +
   guides(fill = guide_legend(nrow = 3)) +
   plot_theme +
   theme(plot.title = element_text(size = 24),
@@ -1094,9 +1094,9 @@ ggplot() +
         panel.grid.major.x = element_blank())
 ```
 
-#### Figure: first disclosure of AI tool or model in reviews
+#### Figure: AI tool or model disclosed in reviews
 
-One bar for each AI tool or model, from the reviews of the analysis rounds. Each review is counted once, under the first tool it names in `ai_cues` (the cues are listed in a fixed order, so this is the first one listed). The bar is the number of reviews, and the label also gives the number of reviewers who wrote them. The bars add up to the number of reviews showing tool use. The bare words "AI" and "LLM" are left out because they do not name a tool. A cue such as "Claude Opus 5.5" counts as Claude.
+One bar for each AI tool or model, from the reviews of the analysis rounds. Each review is counted once, under the first tool it names in `ai_cues` (the cues are listed in a fixed order, so this is the first one listed). The bar is the number of reviews, and the label also gives the number of reviewers who wrote them. A review that only mentions AI or LLMs in general, without naming a tool, is counted as "AI (general)". The bars add up to the number of reviews with an AI cue. A cue such as "Claude Opus 5.5" counts as Claude.
 
 ```{r}
 #| label: rounds-tools-figure
@@ -1108,13 +1108,17 @@ tool_names <- names(ai_cues)[str_detect(names(ai_cues), strong_cue_pattern)]
 
 # The first tool named in each review. `ai_cues` lists the cues in a fixed order,
 # so the first cue that names a tool is the first one listed.
-# A cue such as "Claude Opus 5.5" counts as Claude. Reviews with no tool are left out.
+# A cue such as "Claude Opus 5.5" counts as Claude.
+# A review with only a general cue (such as "AI" or "LLM") is counted as "AI (general)".
+# Reviews with no AI cue are left out.
+general_label <- "AI (general)"
 first_tool_per_review <- reviews_in_rounds |>
   mutate(
     tool = map_chr(str_split(ai_cues, "; "), function(cues) {
       named <- cues[str_detect(cues, strong_cue_pattern)]
-      if (length(named) == 0) return(NA_character_)
-      tool_names[str_starts(named[1], fixed(tool_names))][1]
+      if (length(named) > 0) return(tool_names[str_starts(named[1], fixed(tool_names))][1])
+      if (any(cues != "")) return(general_label)
+      NA_character_
     })
   ) |>
   filter(!is.na(tool))
@@ -1134,13 +1138,50 @@ ggplot(tools_named, aes(reviews, tool)) +
   geom_col(fill = okabe_ito[["blue"]], width = 0.65) +
   geom_text(aes(label = label), hjust = -0.05, size = 18 / .pt) +
   scale_x_continuous(breaks = whole_numbers, expand = expansion(mult = c(0, 0.55))) +
-  labs(x = "Number of first and second reviews disclosing use of this tool", y = NULL,
-       title = "Disclosed AI tool or model use ",
-       subtitle = sprintf("First and second round reviews. Each disclosure is counted once.\n%d of %d reviews disclose at least one.",
-                          nrow(first_tool_per_review), nrow(reviews_in_rounds))) +
+  labs(x = "Number of reviews where AI tool or model is disclosed", y = NULL,
+       title = "AI tool or model disclosed in first and second round reviews",
+       subtitle = sprintf("%d of %d first and second round reviews have an AI cue; %d name a specific tool or model",
+                          nrow(first_tool_per_review), nrow(reviews_in_rounds),
+                          sum(first_tool_per_review$tool != general_label))) +
   plot_theme +
   theme(plot.title = element_text(size = 24), plot.subtitle = element_text(size = 18),
         panel.grid.major.y = element_blank())
+```
+
+## Codes
+
+The `code` column of the checked file holds the themes you wrote down while reading the reviews, for example `mentoring` or `filtered ai`. A review can have several codes, separated by commas, so the counts below add up to more than the number of coded reviews. Only first and second round reviews with an AI cue (a named tool or model, or a general mention of AI) that were written by a GitHub organization member (`author_association` is `MEMBER`) are counted. Each code is counted once per review. The reviewers column is the number of different reviewers who wrote those reviews. The reviews you coded are not a random sample, so these counts do not say how common a theme is among all reviews.
+
+```{r}
+#| label: coded-themes
+if (!"code" %in% names(reviews_in_rounds)) {
+  message("The checked file has no `code` column, so there are no coded themes to count.")
+} else {
+  # The reviews to describe: first and second round reviews with any AI cue (a named tool or model,
+  # or only a general mention such as "AI" or "LLM") that were written by a GitHub organization member.
+  # To count only reviews that name a tool or model, use `strong_cue` instead of `any_cue`.
+  themed_reviews <- reviews_in_rounds |>
+    filter(any_cue, author_association == "MEMBER")
+
+  # Of these, the reviews that have at least one code.
+  coded_reviews <- themed_reviews |>
+    filter(!is.na(code), str_squish(code) != "")
+
+  theme_counts <- coded_reviews |>
+    select(reviewer_id, comment_id, code) |>
+    separate_rows(code, sep = ",") |>                  # one row per review and code
+    mutate(code = str_to_lower(str_squish(code))) |>   # "Mentoring" and "mentoring" are the same code
+    filter(code != "") |>
+    distinct(comment_id, reviewer_id, code) |>         # count a code once per review
+    group_by(code) |>
+    summarise(reviews = n(), reviewers = n_distinct(reviewer_id), .groups = "drop") |>
+    arrange(desc(reviews), code)
+
+  cat(nrow(coded_reviews),
+      "first and second round reviews with an AI cue and at least one code.\n")
+  write_csv(theme_counts, file.path(output_dir, "coded_themes_rounds12.csv"))
+  knitr::kable(theme_counts)
+}
 ```
 
 ## Files written to `output/`
@@ -1150,3 +1191,4 @@ ggplot(tools_named, aes(reviews, tool)) +
 -   The checked copy of `reviews.csv` (the file named in `verified_file`), made by you in Stage 2.
 -   `reviewers_summary_verified.csv`: one row per reviewer, from the checked file (Stage 3).
 -   `reviewers_summary_rounds12.csv`: one row per reviewer, from first and second round reviews only, with the reviewer group (Stage 3).
+-   `coded_themes_rounds12.csv`: how many first and second round reviews, and how many reviewers, have each hand-applied code (Stage 3). Counts only, no comment text.
