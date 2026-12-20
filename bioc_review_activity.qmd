@@ -749,21 +749,33 @@ reviews_in_rounds <- filter(review_rows, round_label %in% analysis_rounds)
 
 #### Cue rate by round
 
-Only the rounds in `analysis_rounds` are shown, because only the first and second round reviews were coded. "Showing tool use" means the review has a strong cue. The table counts both reviews and reviewers, because one reviewer can write many reviews. `percent_of_reviews_showing_tool_use` is the percent of the reviews in that round that show tool use. It is not a percent of reviewers.
+Only the rounds in `analysis_rounds` are shown, because only the first and second round reviews were coded. "Showing tool use" means the review has a strong cue. The table counts both reviews and reviewers, because one reviewer can write many reviews. "Percent of reviews showing tool use" is the percent of the reviews in that row that show tool use. It is not a percent of reviewers. The Total row counts each reviewer once, so its reviewer counts can be lower than the sum of the rounds.
 
 ```{r}
 #| label: rounds-compare
-cue_by_round <- reviews_in_rounds |>
-  mutate(round = factor(round_label, levels = analysis_rounds)) |>
-  group_by(round) |>
-  summarise(
-    reviews                    = n(),
-    reviewers                  = n_distinct(reviewer_id),
-    reviews_showing_tool_use   = sum(strong_cue),
-    percent_of_reviews_showing_tool_use = round(100 * mean(strong_cue)),
-    reviewers_showing_tool_use = n_distinct(reviewer_id[strong_cue]),
-    .groups = "drop"
-  )
+# One row of counts for any set of reviews.
+summarise_tool_use <- function(reviews) {
+  reviews |>
+    summarise(
+      Reviews                             = n(),
+      Reviewers                           = n_distinct(reviewer_id),
+      `Reviews showing tool use`          = sum(strong_cue),
+      `Percent of reviews showing tool use` = round(100 * mean(strong_cue)),
+      `Reviewers showing tool use`        = n_distinct(reviewer_id[strong_cue]),
+      .groups = "drop"
+    )
+}
+
+cue_by_round <- bind_rows(
+  reviews_in_rounds |>
+    mutate(Round = factor(round_label, levels = analysis_rounds)) |>
+    group_by(Round) |>
+    summarise_tool_use() |>
+    mutate(Round = as.character(Round)),
+  reviews_in_rounds |>
+    summarise_tool_use() |>
+    mutate(Round = "Total")
+)
 
 knitr::kable(cue_by_round)
 
@@ -774,7 +786,7 @@ top_reviewer <- reviews_in_rounds |>
   slice(1)
 ```
 
-In these rounds, `r top_reviewer$reviewer_id` wrote `r top_reviewer$n` of the `r sum(cue_by_round$reviews_showing_tool_use)` reviews showing tool use, so one reviewer is a large part of the result.
+In these rounds, `r top_reviewer$reviewer_id` wrote `r top_reviewer$n` of the `r sum(reviews_in_rounds$strong_cue)` reviews showing tool use, so one reviewer is a large part of the result.
 
 #### Groups of reviewers
 
@@ -1177,8 +1189,8 @@ if (!"code" %in% names(reviews_in_rounds)) {
     summarise(reviews = n(), reviewers = n_distinct(reviewer_id), .groups = "drop") |>
     arrange(desc(reviews), code)
 
-  cat(nrow(coded_reviews),
-      "first and second round reviews with an AI cue and at least one code.\n")
+  cat(nrow(coded_reviews), "of", nrow(themed_reviews),
+      "first and second round reviews with an AI cue (by members) have at least one code.\n")
   write_csv(theme_counts, file.path(output_dir, "coded_themes_rounds12.csv"))
   knitr::kable(theme_counts)
 }
