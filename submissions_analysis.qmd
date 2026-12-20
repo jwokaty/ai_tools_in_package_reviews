@@ -37,9 +37,12 @@ dir.create(OUT_DIR, showWarnings = FALSE)
 now_utc      <- now(tzone = "UTC")
 window_start <- floor_date(now_utc %m-% years(YEARS_BACK), "month")
 
-# ColorBrewer pastel1 colours: pastel1[1] for single-colour plots, pastel1[2] for the average line;
-# plots with several groups use scale_*_brewer(palette = "pastel1")
-pastel1 <- scales::brewer_pal(palette = "Pastel1")(8)
+# Okabe-Ito colours, chosen to stay distinguishable for people with colour blindness:
+# blue for single-colour plots, orange for the average line;
+# plots with several groups use scale_*_manual(values = group_colours), in this order
+okabe_ito <- c(blue = "#0072B2", orange = "#E69F00", sky_blue = "#56B4E9", green = "#009E73",
+               vermillion = "#D55E00", purple = "#CC79A7", yellow = "#F0E442")
+group_colours <- unname(okabe_ito)
 
 # White plot background with gray grid lines, for every plot (try theme_minimal() for no border)
 theme_set(theme_bw(base_size = 13))
@@ -418,8 +421,8 @@ avg_new <- new_per_month |> filter(month < floor_date(now_utc, "month")) |>
   pull(new_unique_packages) |> mean()
 
 ggplot(new_per_month, aes(month, new_unique_packages)) +
-  geom_col(fill = pastel1[1]) +
-  geom_hline(yintercept = avg_new, linetype = "dashed", colour = pastel1[2], linewidth = 0.8) +
+  geom_col(fill = okabe_ito[["blue"]]) +
+  geom_hline(yintercept = avg_new, linetype = "dashed", colour = okabe_ito[["orange"]], linewidth = 0.8) +
   annotate("label", x = min(new_per_month$month), y = avg_new, hjust = 0, vjust = -0.3,
            fill = "white", colour = "black", label = paste0("average: ", round(avg_new, 1), " per month")) +
   scale_y_continuous(breaks = whole_numbers) +
@@ -472,13 +475,13 @@ review_per_month |> select(month, in_review_end_of_month) |>
            levels = c("in_review_end_of_month", "entered_review", "accepted_from_review"),
            labels = c("In review at end of month", "Entered review during month", "Accepted during month"))) |>
   ggplot(aes(month, packages, colour = measure)) + geom_line() + geom_point() +
-  scale_colour_brewer(palette = "Pastel1") +
+  scale_colour_manual(values = group_colours) +
   scale_y_continuous(breaks = whole_numbers) +
   labs(x = NULL, y = "Packages", colour = NULL,
        title = "Packages in review, entering review and accepted, by month")
 
 ggplot(closed_per_month, aes(month, n, fill = outcome)) + geom_col() +
-  scale_fill_brewer(palette = "Pastel1") +
+  scale_fill_manual(values = group_colours) +
   scale_y_continuous(breaks = whole_numbers) +
   labs(x = NULL, y = "Packages", fill = NULL, title = "Packages closed per month, by outcome")
 ```
@@ -545,7 +548,7 @@ rounds_cohort |> group_by(outcome) |>
   summarise(n = n(), median_turns = median(n_rounds_turns), mean_turns = mean(n_rounds_turns),
             median_pushes = median(n_pushes), median_reports = median(n_reports))
 
-ggplot(rounds_cohort, aes(n_rounds_turns)) + geom_bar(fill = pastel1[1]) + facet_wrap(~outcome, scales = "free_y") +
+ggplot(rounds_cohort, aes(n_rounds_turns)) + geom_bar(fill = okabe_ito[["blue"]]) + facet_wrap(~outcome, scales = "free_y") +
   scale_x_continuous(breaks = whole_numbers) + scale_y_continuous(breaks = whole_numbers) +
   labs(x = "Reviewer-maintainer rounds", y = "Packages")
 
@@ -593,7 +596,7 @@ wait_by_month |> print(n = 80)
 
 ggplot(wait_by_month, aes(month, median_days, colour = repo)) +
   geom_line() + geom_point(aes(size = packages)) +
-  scale_colour_brewer(palette = "Pastel1") +
+  scale_colour_manual(values = group_colours) +
   scale_size_continuous(range = c(2, 6), breaks = whole_numbers) +
   labs(x = "Month the first reviewer was assigned", y = "Median days from submission",
        colour = NULL, size = "Packages",
@@ -629,7 +632,7 @@ first_comment_by_month |> print(n = 80)
 ggplot(first_comment_by_month, aes(month, median_days, colour = repo)) +
   geom_line() + geom_point(size = 3) +
   geom_text(aes(label = packages), colour = "black", vjust = -1, size = 3, show.legend = FALSE) +   # number of packages
-  scale_colour_brewer(palette = "Pastel1") +
+  scale_colour_manual(values = group_colours) +
   scale_y_continuous(expand = expansion(mult = c(0.05, 0.12))) +
   labs(x = "Month of the first reviewer comment", y = "Median days from submission",
        colour = NULL,
@@ -680,7 +683,7 @@ print(reviewer_load_by_month, n = Inf, width = 160)
 
 # Reviewers active and average load per active reviewer
 ggplot(reviewer_load_by_month, aes(month, active_reviewers)) +
-  geom_line(colour = pastel1[1]) + geom_point(colour = pastel1[1]) +
+  geom_line(colour = okabe_ito[["blue"]]) + geom_point(colour = okabe_ito[["blue"]]) +
   scale_y_continuous(breaks = whole_numbers) +
   labs(x = NULL, y = "Reviewers", title = "Reviewers with a package in review each month")
 
@@ -688,7 +691,7 @@ reviewer_load_by_month |>
   select(month, mean = mean_per_reviewer, busiest = max_per_reviewer) |>
   pivot_longer(-month, names_to = "measure", values_to = "packages") |>
   ggplot(aes(month, packages, colour = measure)) + geom_line() + geom_point() +
-  scale_colour_brewer(palette = "Pastel1") +
+  scale_colour_manual(values = group_colours) +
   labs(x = NULL, y = "Packages in review", colour = NULL,
        title = "Packages in review per active reviewer: average and busiest")
 ```

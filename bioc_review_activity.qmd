@@ -905,7 +905,7 @@ Counting any cue, which also includes the bare words "AI" and "LLM", changes the
 knitr::kable(filter(reviewer_table, first_and_second_round_reviews > 0))
 ```
 
-#### Figure: First disclosure of AI tool or model use by reviewers per month
+#### Figure: when reviewers first showed AI tool use, and how many
 
 The top panel counts the reviewers whose first review showing AI tool use (a strong cue) was in each month. The number under each month is the running total, the reviewers who have shown AI tool use so far. The bottom panel is one bar with all reviewers who have a first or second round review, split into the groups above. The last month is usually not complete, so its label says up to which day the data goes.
 
@@ -914,7 +914,8 @@ The top panel counts the reviewers whose first review showing AI tool use (a str
 #| fig-width: 13.33
 #| fig-height: 8
 #| fig-dpi: 150
-pastel1 <- scales::brewer_pal(palette = "Pastel1")(8)
+# Okabe-Ito colours, chosen to stay distinguishable for people with colour blindness.
+okabe_ito <- c(blue = "#0072B2", sky_blue = "#56B4E9", orange = "#E69F00", purple = "#CC79A7")
 
 # ---- Top panel: new reviewers showing AI tool use, per month -------------------
 
@@ -958,13 +959,13 @@ plot_theme <- theme_bw(base_size = 20) +
         panel.grid.minor = element_blank())
 
 when_plot <- ggplot(new_per_month, aes(factor(month), new_reviewers)) +
-  geom_col(fill = pastel1[2], width = 0.6) +
+  geom_col(fill = okabe_ito[["blue"]], width = 0.6) +
   geom_text(aes(label = new_reviewers), vjust = -0.4, size = 20 / .pt) +
   scale_x_discrete(labels = new_per_month$axis_label) +
   scale_y_continuous(breaks = whole_numbers, expand = expansion(mult = c(0, 0.12))) +
-  labs(x = "Month of first review disclosing AI tool or model use",
+  labs(x = "Month of first review showing AI tool use",
        y = "Reviewers",
-       title = "Month of first disclosure of AI tool or model use") +
+       title = "When: new reviewers showing AI tool use") +
   plot_theme +
   theme(panel.grid.major.x = element_blank())
 
@@ -972,13 +973,13 @@ when_plot <- ggplot(new_per_month, aes(factor(month), new_reviewers)) +
 
 # Short group names for the figure, in the order they appear along the bar.
 figure_group_names <- c(
-  "cue from the start" = "AI tool or model\ndisclosure at start",
-  "adopter"            = "Adopter",
-  "possible adopter"   = "Possible adopter",
-  "no cue"             = "No AI tool or model disclosure"
+  "cue from the start" = "AI tool use from\ntheir first review",
+  "adopter"            = "Adopter:\nstarted later",
+  "possible adopter"   = "Possible adopter:\nstarted later",
+  "no cue"             = "No sign of\nAI tool use"
 )
 figure_group_colours <- setNames(
-  c(pastel1[2], pastel1[3], pastel1[5], "#E5E5E5"),
+  c(okabe_ito[["sky_blue"]], okabe_ito[["orange"]], okabe_ito[["purple"]], "#E5E5E5"),
   figure_group_names
 )
 
@@ -992,7 +993,6 @@ group_counts <- reviewer_rounds_all |>
 
 n_reviewers_in_figure <- sum(group_counts$n)
 bar_height <- 0.7    # make this smaller for a thinner bar (keep it above about 0.5 so the numbers fit)
-
 
 how_many_plot <- ggplot(group_counts) +
   geom_rect(aes(xmin = start, xmax = end, ymin = 0, ymax = bar_height, fill = label),
@@ -1078,8 +1078,10 @@ ggplot() +
   geom_text(data = bar_totals, aes(middle, total, label = total), vjust = -0.4, size = 18 / .pt) +
   # count inside each part of the left bar (parts with at least 4 reviews)
   geom_text(data = filter(reviews_per_month, reviews >= 4, bar == "tool use"),
-            aes((left + right) / 2, (bottom + top) / 2, label = reviews), size = 18 / .pt) +
-  scale_fill_brewer(palette = "Pastel1") +
+            aes((left + right) / 2, (bottom + top) / 2, label = reviews,
+                colour = kind == review_kinds[1]), size = 18 / .pt) +
+  scale_colour_manual(values = c("TRUE" = "white", "FALSE" = "black"), guide = "none") +  # white text on the dark blue
+  scale_fill_manual(values = c(okabe_ito[["blue"]], okabe_ito[["sky_blue"]], okabe_ito[["orange"]])) +
   scale_x_continuous(breaks = seq_along(all_months), labels = month_labels) +
   scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
   labs(x = "Month", y = "Number of reviews", fill = NULL,
@@ -1092,7 +1094,7 @@ ggplot() +
         panel.grid.major.x = element_blank())
 ```
 
-#### Figure: first AI tool or model named in reviews
+#### Figure: first disclosure of AI tool or model in reviews
 
 One bar for each AI tool or model, from the reviews of the analysis rounds. Each review is counted once, under the first tool it names in `ai_cues` (the cues are listed in a fixed order, so this is the first one listed). The bar is the number of reviews, and the label also gives the number of reviewers who wrote them. The bars add up to the number of reviews showing tool use. The bare words "AI" and "LLM" are left out because they do not name a tool. A cue such as "Claude Opus 5.5" counts as Claude.
 
@@ -1128,15 +1130,13 @@ tools_named <- first_tool_per_review |>
                     reviewers, if_else(reviewers == 1, "reviewer", "reviewers"))
   )
 
-disclosure <- paste0("Note: %d of %d first and second round reviews disclosed AI usage. ",
-                     "Other reviews may or may not have used AI.")
 ggplot(tools_named, aes(reviews, tool)) +
-  geom_col(fill = pastel1[2], width = 0.65) +
+  geom_col(fill = okabe_ito[["blue"]], width = 0.65) +
   geom_text(aes(label = label), hjust = -0.05, size = 18 / .pt) +
   scale_x_continuous(breaks = whole_numbers, expand = expansion(mult = c(0, 0.55))) +
-  labs(x = "Number of reviews disclosing AI usage", y = NULL,
-       title = "AI tool or model disclosed in first or second round reviews",
-       subtitle = sprintf(disclosure,
+  labs(x = "Number of first and second reviews disclosing use of this tool", y = NULL,
+       title = "Disclosed AI tool or model use ",
+       subtitle = sprintf("First and second round reviews. Each disclosure is counted once.\n%d of %d reviews disclose at least one.",
                           nrow(first_tool_per_review), nrow(reviews_in_rounds))) +
   plot_theme +
   theme(plot.title = element_text(size = 24), plot.subtitle = element_text(size = 18),
